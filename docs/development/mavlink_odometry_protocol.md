@@ -17,15 +17,18 @@ The CLI permits 921600 for telemetry. This work does not connect/configure a boa
 | 331 | ODOMETRY | 100 Hz | 10000 us |
 | 248 | V2_EXTENSION, message_type 0xBF01 | 50 Hz | 20000 us |
 | 248 | V2_EXTENSION, message_type 0xBF02 | 1 Hz + mapping changes | fixed, see below |
+| 33 | GLOBAL_POSITION_INT (USE_GPS builds) | `mavlink_pos_rate` (factory default 2 Hz; 0 disables) | 10000 us |
 
-`MAV_CMD_SET_MESSAGE_INTERVAL` supports only these two IDs. Negative disables; zero
+`MAV_CMD_SET_MESSAGE_INTERVAL` supports IDs 331, 248 and, with USE_GPS, 33. Negative disables; zero
 restores default; positive selects an interval clamped to the minimum. For ID 248,
 the requested interval applies to health; disabling 248 disables both private
 types. Origin cadence remains fixed at 1 Hz plus mapping/validity changes. There
 is only one ID-248 stream-table entry and no subtype-specific interval command. Positive
 intervals above the minimum are rounded down to whole milliseconds. Nonfinite and
-excessive values are denied. Legacy stream settings remain in PG/CLI for config
-compatibility but do not control this link. Old IDs cannot be re-enabled.
+excessive values are denied. `mavlink_pos_rate` controls the default interval of
+GLOBAL_POSITION_INT only; a positive interval command can enable ID 33 even when
+that config rate is zero. Other legacy stream settings remain in PG/CLI for config
+compatibility but do not control this link. Other removed IDs cannot be re-enabled.
 
 TIMESYNC/PING, COMMAND_ACK, capability/version/mode queries, and existing command/
 Mission processing remain. HEARTBEAT, SYSTEM_TIME and MISSION_CURRENT are available
@@ -35,9 +38,36 @@ no periodic broadcast. Generic GCS discovery requiring periodic HEARTBEAT is not
 guaranteed on this dedicated link. MSP control is retained.
 
 Removed periodic senders: SYS_STATUS, RC_CHANNELS_RAW, GPS_RAW_INT,
-GLOBAL_POSITION_INT, GPS_GLOBAL_ORIGIN, HOME_POSITION, ATTITUDE, HEARTBEAT, VFR_HUD,
+GPS_GLOBAL_ORIGIN, HOME_POSITION, ATTITUDE, HEARTBEAT, VFR_HUD,
 BATTERY_STATUS and MISSION_CURRENT. Reference raw HIGHRES_IMU/SCALED_PRESSURE and
 GPS snapshot hooks/configuration were not ported. Sensor drivers are retained.
+
+## GLOBAL_POSITION_INT fields (restored 2026-11-12)
+
+ID 33 restores the field sources from base `6dbc4218`, gated on
+`sensors(SENSOR_GPS)`. Latitude/longitude are `gpsSol.llh.lat/lon` in degE7;
+MSL altitude is `gpsSol.llh.altCm * 10` in mm; relative altitude is
+`getEstimatedAltitudeCm() * 10` in mm. Velocity is `gpsSol.velned` in world N/E/D
+cm/s, and heading is `attitude.values.yaw * 10` in centidegrees. These geographic
+fields retain the original GPS semantics; they are not the fused ODOMETRY state.
+As in the base sender, sensor presence alone permits sending; this message does
+not certify a valid/current GPS fix or carry GPS sample age.
+
+`time_boot_ms` uses `millis()` at send time, correcting the base sender's use of
+`micros()` in this millisecond field. It is a 32-bit boot timestamp, not UTC or
+the ODOMETRY estimator epoch. Initial scheduling adds a 2 ms phase offset to avoid
+the normal ODOMETRY/health deadlines. The existing whole-frame, nonblocking TX
+check also applies to this message; congestion drops the attempt until its next
+deadline. ODOMETRY and health remain first in the scheduling order.
+
+Restoration validation (2026-11-12): `mavlink_odometry_unittest` 17 passed and
+`mavlink_time_unittest` 1 passed with GCC. `make IFLIGHT_BLITZ_H7_PRO -j4` and
+the MAVLink-enabled SITL build below passed. The updated SITL harness passed
+with `mavlink_pos_rate = 10`: GLOBAL_POSITION_INT 10.000 Hz, ODOMETRY 98.891 Hz,
+health 50.147 Hz; GPS field/time checks, disable/restore, existing command checks
+and TIMESYNC passed. `git diff --check` passed. The firmware build includes the
+working tree's pre-existing GPS parser edits. No board was flashed; local TCP
+SITL does not establish physical UART rates or flight behaviour.
 
 ## ODOMETRY fields
 
@@ -169,8 +199,8 @@ configurations without a captured GPS Z offset cannot support MSL goals; local
 control remains available. This mapping aligns coordinate definitions, not GNSS
 MSL or fused-altitude absolute accuracy. No fusion setting is changed here.
 
-The existing nonblocking scheduler attempts origin only on slots where neither
-ODOMETRY nor health was due, at 1 Hz and promptly after mapping/validity changes.
+The existing nonblocking scheduler attempts origin only on slots where no
+periodic stream was due, at 1 Hz and promptly after mapping/validity changes.
 Successful send records the snapshot and next 1-second deadline; UART congestion
 retries metadata on a later idle slot, with no queued state/control messages.
 ODOMETRY keeps priority and health retains its 5 ms stagger.
@@ -253,6 +283,8 @@ ODOMETRY <=233 payload+12 framing=245 bytes. Used health payload is <=73+12=85 b
 on wire (266 bytes if all 249 extension payload bytes were used). Default bound:
 `245*100 + 85*50 = 28750 bytes/s`, **287500 bit/s or 31.2% of 921600** at 8N1.
 Full 266-byte health would yield 41.0%. These are theoretical capacity bounds.
+These figures exclude origin metadata and the restored GLOBAL_POSITION_INT,
+which adds up to 40 bytes per frame (80 bytes/s at the factory 2 Hz default).
 Signing is not enabled; its 13 bytes would make ODOMETRY exceed a 256-byte TX buffer.
 
 UART default TX buffer: 256 bytes, or 1280 with USE_MSP_DISPLAYPORT. Before writing,

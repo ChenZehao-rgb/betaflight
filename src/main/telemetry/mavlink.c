@@ -732,19 +732,54 @@ static bool mavlinkSendEstimatorHealth(void)
     return true;
 }
 
-// The only periodic streams. Removed sensor messages cannot be re-enabled by
+#ifdef USE_GPS
+static bool mavlinkSendGpsGlobalPosition(void)
+{
+    if (!sensors(SENSOR_GPS)) {
+        return true;
+    }
+
+    // Preserve the 2026.6.1 geographic/GPS fields; time_boot_ms is in ms.
+    mavlink_msg_global_position_int_pack(MAVLINK_SYSTEM_ID, MAVLINK_COMPONENT_ID, &mavMsg,
+        millis(),
+        gpsSol.llh.lat, gpsSol.llh.lon,
+        gpsSol.llh.altCm * 10, getEstimatedAltitudeCm() * 10,
+        gpsSol.velned.velN, gpsSol.velned.velE, gpsSol.velned.velD,
+        (uint16_t)(attitude.values.yaw * 10));
+    const uint16_t length = mavlink_msg_to_send_buffer(mavBuffer, &mavMsg);
+    mavlinkSerialWrite(mavBuffer, length);
+    return true;
+}
+#endif
+
+// Periodic streams. Other removed sensor messages cannot be re-enabled by
 // SET_MESSAGE_INTERVAL. Capability/mission/command replies stay on demand.
 static mavlinkTelemetryOutputMessage_t mavTelemetryOutputMessages[] = {
     { .id = MAVLINK_MSG_ID_ODOMETRY, .stream = 0, .updateInterval = BF_ODOMETRY_INTERVAL_MS,
       .updateTime = 0, .sendMessageFunc = mavlinkSendOdometry },
     { .id = MAVLINK_MSG_ID_V2_EXTENSION, .stream = 0, .updateInterval = BF_HEALTH_INTERVAL_MS,
       .updateTime = 0, .sendMessageFunc = mavlinkSendEstimatorHealth },
+#ifdef USE_GPS
+    { .id = MAVLINK_MSG_ID_GLOBAL_POSITION_INT, .stream = MAV_DATA_STREAM_POSITION, .updateInterval = UINT32_MAX,
+      .updateTime = 0, .sendMessageFunc = mavlinkSendGpsGlobalPosition },
+#endif
 };
 #define TELEMETRIES_OUTPUT_MESSAGES_COUNT ARRAYLEN(mavTelemetryOutputMessages)
 
 static uint32_t defaultInterval(uint32_t id)
 {
+#ifdef USE_GPS
+    if (id == MAVLINK_MSG_ID_GLOBAL_POSITION_INT) {
+        const uint32_t rate = telemetryConfig()->mavlink_position_rate;
+        return rate ? MAX(1000 / rate, (uint32_t)MIN_MAVLINK_TELEMETRY_UPDATE_INTERVAL_MS) : UINT32_MAX;
+    }
+#endif
     return id == MAVLINK_MSG_ID_ODOMETRY ? BF_ODOMETRY_INTERVAL_MS : BF_HEALTH_INTERVAL_MS;
+}
+
+static uint32_t minimumInterval(uint32_t id)
+{
+    return id == MAVLINK_MSG_ID_GLOBAL_POSITION_INT ? MIN_MAVLINK_TELEMETRY_UPDATE_INTERVAL_MS : defaultInterval(id);
 }
 
 static void configureMAVLinkOutputMessagesIntervals(void)
@@ -753,8 +788,11 @@ static void configureMAVLinkOutputMessagesIntervals(void)
     mavlink_set_proto_version(MAVLINK_COMM_0, 2);
     for (unsigned i = 0; i < TELEMETRIES_OUTPUT_MESSAGES_COUNT; ++i) {
         mavTelemetryOutputMessages[i].updateInterval = defaultInterval(mavTelemetryOutputMessages[i].id);
-        // Stagger health by 5ms; a 245-byte odometry frame fits a 256-byte UART.
-        mavTelemetryOutputMessages[i].updateTime = now + mavTelemetryOutputMessages[i].updateInterval + 5*i;
+        // Stagger health by 5ms and GPS by 2ms to keep a 245-byte odometry
+        // frame separate from other frames on a 256-byte UART buffer.
+        const uint32_t phase = mavTelemetryOutputMessages[i].id == MAVLINK_MSG_ID_GLOBAL_POSITION_INT ? 2 : 5*i;
+        const uint32_t interval = mavTelemetryOutputMessages[i].updateInterval;
+        mavTelemetryOutputMessages[i].updateTime = now + (interval == UINT32_MAX ? 0 : interval) + phase;
     }
 }
 
@@ -786,8 +824,8 @@ static bool setMessageUpdateInterval(uint32_t messageId, uint32_t intervalMs)
             if (intervalMs == 0) { // Set default value
                 intervalMs = defaultInterval(messageId);
             }
-            if (intervalMs < defaultInterval(messageId)) {
-                intervalMs = defaultInterval(messageId);
+            if (intervalMs < minimumInterval(messageId)) {
+                intervalMs = minimumInterval(messageId);
             }
             mavTelemetryOutputMessages[i].updateInterval = intervalMs;
             mavTelemetryOutputMessages[i].updateTime = millis() + (intervalMs == UINT32_MAX ? 0 : intervalMs);

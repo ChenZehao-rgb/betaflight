@@ -82,15 +82,28 @@ def main():
         try:
             sitl.provision(['feature TELEMETRY', 'feature GPS',
                 'serial 1 512 115200 115200 921600 115200',
+                'set mavlink_pos_rate = 10',
                 'set msp_override_timeout_ms = 50'])
             feed.start()
             sitl.start()
             link = mavutil.mavlink_connection('tcp:127.0.0.1:5762', dialect='common')
             collect(link, 2)
             data = collect(link, 5)
-            assert set(data) == {'ODOMETRY', 'V2_EXTENSION'}, set(data)
+            assert set(data) == {'ODOMETRY', 'V2_EXTENSION', 'GLOBAL_POSITION_INT'}, set(data)
             odo = data['ODOMETRY']
-            h = [health(m) for m in data['V2_EXTENSION']]
+            assert all(m.message_type in (0xBF01, 0xBF02) for m in data['V2_EXTENSION'])
+            h = [health(m) for m in data['V2_EXTENSION'] if m.message_type == 0xBF01]
+            positions = data['GLOBAL_POSITION_INT']
+            position_rate = rate([m.time_boot_ms * 1000 for m in positions])
+            assert 9.5 <= position_rate <= 10.5, position_rate
+            for p in positions:
+                assert abs(p.lat - round(HOME_LAT * 1e7)) <= 1
+                assert abs(p.lon - round(HOME_LON * 1e7)) <= 1
+                assert abs(p.alt - HOME_ALT_M * 1000) <= 10
+                assert (p.vx, p.vy, p.vz) == (0, 0, 0)
+                assert 0 <= p.hdg < 36000
+            assert abs(positions[0].time_boot_ms * 1000 - odo[0].time_usec) < 200000
+            print(f'GLOBAL_POSITION_INT={position_rate:.3f}Hz; GPS fields and boot milliseconds validated', flush=True)
             times = [m.time_usec for m in odo]
             assert all(b > a for a, b in zip(times, times[1:]))
             odo_rate, health_rate = rate(times), rate([m['time'] for m in h])
@@ -115,16 +128,16 @@ def main():
             assert len(paired) > .8*len(h)
             assert all(bytime[m['time']].reset_counter == m['reset']%256 for m in paired)
             print(f'Validated {len(odo)} ODOMETRY, {len(h)} health, {len(paired)} paired state epochs', flush=True)
-            for old_id in [0,1,24,30,33,35,65,74,105,137,147]:
+            for old_id in [0,1,24,30,35,65,74,105,137,147]:
                 ack, _ = command(link, 511, old_id, 10000)
                 assert ack.result == mavutil.mavlink.MAV_RESULT_DENIED, old_id
-            for msg_id, name in [(331,'ODOMETRY'),(248,'V2_EXTENSION')]:
+            for msg_id, name, minimum in [(331,'ODOMETRY',10),(248,'V2_EXTENSION',10),(33,'GLOBAL_POSITION_INT',3)]:
                 ack, _ = command(link,511,msg_id,-1)
                 assert ack.result == 0
                 assert not collect(link,.4)[name]
                 ack, _ = command(link,511,msg_id,0)
                 assert ack.result == 0
-                assert len(collect(link,.5)[name]) > 10
+                assert len(collect(link,.5)[name]) >= minimum
             ack, responses = command(link,512,148) # AUTOPILOT_VERSION
             assert ack.result == 0 and responses['AUTOPILOT_VERSION']
             ack, responses = command(link,512,0) # On-demand HEARTBEAT
@@ -151,7 +164,7 @@ def main():
                          (states[-1].host_receive_time - states[0].host_receive_time))
                 assert abs(ratio - 1.) < .02, (clock_rate, ratio)
                 print(f'physics rate={clock_rate}: telemetry/host clock ratio={ratio:.6f}', flush=True)
-            print('PASS: MAVLink2 CRC decode, state timestamps, rates, health pairing, old-stream denial, disable/restore, capabilities, HEARTBEAT and TIMESYNC', flush=True)
+            print('PASS: MAVLink2 CRC decode, GLOBAL_POSITION_INT fields/time/rate, state timestamps, rates, health pairing, old-stream denial, disable/restore, capabilities, HEARTBEAT and TIMESYNC', flush=True)
         except Exception:
             log_path = os.path.join(directory, 'sitl.log')
             if os.path.exists(log_path):

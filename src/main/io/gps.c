@@ -1964,13 +1964,173 @@ static bool writeGpsSolutionNmea(gpsSolutionData_t *sol, const gpsDataNmea_t *da
     }
 }
 
+/*
+ * Unicore (和芯星通) AGRICA proprietary ASCII message.
+ *
+ * AGRICA is not an NMEA sentence: it starts with '#', the header is terminated
+ * by ';' and the payload is a comma separated field list. It can be interleaved
+ * with the normal NMEA sentences on the same port. Enable it on the module with
+ * e.g. "AGRICA COM1 1" (the message is named AGRICA in the Unicore manual).
+ *
+ * Example:
+ * #AGRICA,97,GPS,FINE,2190,363942000,0,0,18,12;GNSS,232,21,12,30,5,5,24,...,
+ *         -0.003,0.001,0.004,...,0*0b2e294a
+ * The payload fields of interest (see "AGRIC 数据结构" in the Unicore N4
+ * protocol manual) are the NED velocities in m/s, reported as North, East, Up.
+ */
+#define AGRIC_FIELD_MAX_LEN 24
+
+#define AGRIC_IDX_VEL_NORTH  23
+#define AGRIC_IDX_VEL_EAST   24
+#define AGRIC_IDX_VEL_UP     25
+#define AGRIC_IDX_SPEED_TYPE 54 // 0 = velocity solution valid, 1 = invalid
+
+static bool agricFrameActive = false;
+static bool agricInPayload = false;
+static bool agricInChecksum = false;
+static bool agricIsAgrica = false;
+static uint8_t agricFieldIndex = 0;
+static uint8_t agricOffset = 0;
+static char agricField[AGRIC_FIELD_MAX_LEN];
+
+// Convert an AGRICA velocity field (m/s, up to 4 decimals) to cm/s
+static int16_t agricVelocityToCms(const char *str)
+{
+    bool negative = false;
+    int32_t metres = 0;
+    int32_t fraction = 0;
+    uint8_t fractionDigits = 0;
+
+    if (*str == '-' || *str == '+') {
+        negative = (*str == '-');
+        str++;
+    }
+
+    while (*str >= '0' && *str <= '9') {
+        metres = MIN(metres * 10 + (*str - '0'), 1000); // clamp, protects against corrupted input
+        str++;
+    }
+
+    if (*str == '.') {
+        str++;
+        while (*str >= '0' && *str <= '9' && fractionDigits < 4) {
+            fraction = fraction * 10 + (*str - '0');
+            fractionDigits++;
+            str++;
+        }
+    }
+
+    while (fractionDigits < 4) {
+        fraction *= 10;
+        fractionDigits++;
+    }
+
+    // value was parsed as 1e-4 m/s, convert to cm/s with rounding
+    int32_t value = metres * 100 + (fraction + 50) / 100;
+    value = MIN(value, 32767);
+
+    return (int16_t)(negative ? -value : value);
+}
+
+static void agricParseField(const char *field, uint8_t index)
+{
+    switch (index) {
+    case AGRIC_IDX_VEL_NORTH:
+        gpsSol.velned.velN = agricVelocityToCms(field);
+        break;
+    case AGRIC_IDX_VEL_EAST:
+        gpsSol.velned.velE = agricVelocityToCms(field);
+        break;
+    case AGRIC_IDX_VEL_UP:
+        // AGRICA reports Up positive, gpsSol is NED (Down positive)
+        gpsSol.velned.velD = -agricVelocityToCms(field);
+        break;
+    case AGRIC_IDX_SPEED_TYPE:
+        if (field[0] == '1') {
+            gpsSol.velned.velN = 0;
+            gpsSol.velned.velE = 0;
+            gpsSol.velned.velD = 0;
+        }
+        break;
+    }
+}
+
+static bool gpsNewFrameAgri(char c)
+{
+    switch (c) {
+    case '#':
+        agricFrameActive = true;
+        agricInPayload = false;
+        agricInChecksum = false;
+        agricIsAgrica = false;
+        agricFieldIndex = 0;
+        agricOffset = 0;
+        break;
+
+    case ',':
+    case ';':
+    case '*':
+        agricField[agricOffset] = 0;
+
+        if (!agricInPayload) {
+            // Header: the first field is the message name, ';' terminates the header
+            if (agricFieldIndex == 0) {
+                agricIsAgrica = (strcmp(agricField, "AGRICA") == 0);
+            }
+            if (c == ';') {
+                agricInPayload = true;
+                agricFieldIndex = 0;
+            } else {
+                agricFieldIndex++;
+            }
+        } else if (!agricInChecksum) {
+            if (agricIsAgrica) {
+                agricParseField(agricField, agricFieldIndex);
+            }
+            if (c == '*') {
+                agricInChecksum = true; // 32 bit CRC follows, ignored
+            } else {
+                agricFieldIndex++;
+            }
+        }
+        agricOffset = 0;
+        break;
+
+    case '\r':
+    case '\n':
+        agricFrameActive = false;
+        agricOffset = 0;
+        break;
+
+    default:
+        if (!agricInChecksum && agricOffset < (AGRIC_FIELD_MAX_LEN - 1)) {
+            agricField[agricOffset++] = c;
+        }
+        break;
+    }
+
+    return false;
+}
+
 static bool gpsNewFrameNMEA(char c)
 {
     static gpsDataNmea_t gps_msg;
-    static char string[15];
+    static char string[16];
     static uint8_t param = 0, offset = 0, parity = 0;
     static uint8_t checksum_param, gps_frame = NO_FRAME;
     bool receivedNavMessage = false;
+
+    // Unicore private ASCII messages ('#') can be interleaved with NMEA sentences
+    if (c == '#') {
+        return gpsNewFrameAgri(c);
+    }
+    if (agricFrameActive) {
+        if (c != '$') {
+            return gpsNewFrameAgri(c);
+        }
+        // '$' before the line ended: abort the broken AGRIC frame and parse this byte as NMEA
+        agricFrameActive = false;
+    }
 
     switch (c) {
 

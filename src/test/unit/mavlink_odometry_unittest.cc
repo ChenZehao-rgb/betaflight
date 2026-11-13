@@ -5,6 +5,11 @@
 extern "C" {
 #include "platform.h"
 #include "drivers/serial.h"
+#include "fc/runtime_config.h"
+#include "flight/imu.h"
+#include "io/gps.h"
+#include "sensors/sensors.h"
+#include "telemetry/telemetry.h"
 #include "telemetry/mavlink_odometry.h"
 #include "telemetry/mavlink_time.h"
 #pragma GCC diagnostic push
@@ -18,9 +23,16 @@ void mavlinkTestTimesync(const mavlink_message_t *msg);
 }
 
 static uint32_t nowUs, freeBytes;
+static bool gpsPresent;
+static int32_t estimatedAltitudeCm;
 static fcStateSnapshot_t state;
 static std::vector<std::vector<uint8_t>> writes;
 extern "C" {
+gpsSolutionData_t gpsSol;
+attitudeEulerAngles_t attitude;
+telemetryConfig_t telemetryConfig_System;
+bool sensors(uint32_t mask) { return gpsPresent && (mask & SENSOR_GPS); }
+int32_t getEstimatedAltitudeCm(void) { return estimatedAltitudeCm; }
 timeUs_t micros(void) { return nowUs; }
 timeMs_t millis(void) { return nowUs / 1000; }
 uint32_t serialTxBytesFree(const serialPort_t *) { return freeBytes; }
@@ -220,6 +232,8 @@ protected:
     serialPort_t port = {};
     void SetUp() override {
         nowUs = 0; freeBytes = 256; writes.clear(); state = sample();
+        gpsPresent = false; gpsSol = {}; attitude = {}; estimatedAltitudeCm = 0;
+        telemetryConfig_System = {}; telemetryConfig_System.mavlink_position_rate = 2;
         state.sequence = 0; state.present = false;
         mavlinkTestInit(&port);
     }
@@ -251,7 +265,7 @@ TEST_F(MavlinkTransport, Actual100And50HzWithIdleSlotOrigin)
         }
     }
     EXPECT_EQ(100u, odo); EXPECT_EQ(49u, health); EXPECT_EQ(1u, origin);
-    for (auto id : {0,1,24,30,33,35,65,74,105,137,147}) EXPECT_FALSE(mavlinkTestSetInterval(id,10));
+    for (auto id : {0,1,24,30,35,65,74,105,137,147}) EXPECT_FALSE(mavlinkTestSetInterval(id,10));
     EXPECT_TRUE(mavlinkTestSetInterval(331, UINT32_MAX));
     const auto count=stats->odometryFrames;
     for (unsigned ms=1001; ms<=1100; ++ms) tick(ms);
@@ -259,6 +273,83 @@ TEST_F(MavlinkTransport, Actual100And50HzWithIdleSlotOrigin)
     EXPECT_TRUE(mavlinkTestSetInterval(331,0));
     for (unsigned ms=1101; ms<=1200; ++ms) tick(ms);
     EXPECT_EQ(count+10, stats->odometryFrames);
+}
+
+TEST_F(MavlinkTransport, GlobalPositionRestoresGpsFieldsAndMillisecondTimeAtConfiguredRate)
+{
+    gpsPresent = true;
+    gpsSol.llh.lat = -275000001; gpsSol.llh.lon = 1530000002;
+    gpsSol.llh.altCm = 12345; estimatedAltitudeCm = -234;
+    gpsSol.velned.velN = -123; gpsSol.velned.velE = 456; gpsSol.velned.velD = -78;
+    attitude.values.yaw = 3599;
+    for (unsigned ms = 0; ms <= 1602; ++ms) tick(ms);
+    unsigned count = 0;
+    for (const auto &wire : writes) {
+        const auto msg = decode(wire);
+        if (msg.msgid != MAVLINK_MSG_ID_GLOBAL_POSITION_INT) continue;
+        mavlink_global_position_int_t p;
+        mavlink_msg_global_position_int_decode(&msg, &p);
+        EXPECT_EQ(502u + 500u * count, p.time_boot_ms);
+        EXPECT_EQ(-275000001, p.lat); EXPECT_EQ(1530000002, p.lon);
+        EXPECT_EQ(123450, p.alt); EXPECT_EQ(-2340, p.relative_alt);
+        EXPECT_EQ(-123, p.vx); EXPECT_EQ(456, p.vy); EXPECT_EQ(-78, p.vz);
+        EXPECT_EQ(35990, p.hdg);
+        ++count;
+    }
+    EXPECT_EQ(3u, count);
+    EXPECT_EQ(160u, mavlinkGetTelemetryStats()->odometryFrames);
+    EXPECT_EQ(79u, mavlinkGetTelemetryStats()->healthFrames);
+    EXPECT_EQ(0u, mavlinkGetTelemetryStats()->droppedFrames);
+}
+
+TEST_F(MavlinkTransport, GlobalPositionRequiresGpsSensor)
+{
+    ASSERT_TRUE(mavlinkTestSetInterval(331, UINT32_MAX));
+    ASSERT_TRUE(mavlinkTestSetInterval(248, UINT32_MAX));
+    tick(502, false);
+    EXPECT_TRUE(writes.empty());
+    gpsPresent = true;
+    tick(1002, false);
+    ASSERT_EQ(1u, writes.size());
+    EXPECT_EQ(MAVLINK_MSG_ID_GLOBAL_POSITION_INT, decode(writes[0]).msgid);
+}
+
+TEST_F(MavlinkTransport, GlobalPositionIntervalDisableRestoreAndZeroConfig)
+{
+    telemetryConfig_System.mavlink_position_rate = 0;
+    mavlinkTestInit(&port);
+    ASSERT_TRUE(mavlinkTestSetInterval(331, UINT32_MAX));
+    ASSERT_TRUE(mavlinkTestSetInterval(248, UINT32_MAX));
+    gpsPresent = true;
+    tick(100, false);
+    EXPECT_TRUE(writes.empty());
+    ASSERT_TRUE(mavlinkTestSetInterval(33, 1)); // Clamp to 10ms, even with zero config rate.
+    tick(109, false); EXPECT_TRUE(writes.empty());
+    tick(110, false); ASSERT_EQ(1u, writes.size());
+    tick(120, false); ASSERT_EQ(2u, writes.size());
+    ASSERT_TRUE(mavlinkTestSetInterval(33, UINT32_MAX));
+    tick(200, false); EXPECT_EQ(2u, writes.size());
+    ASSERT_TRUE(mavlinkTestSetInterval(33, 0)); // Restore disabled config.
+    tick(300, false); EXPECT_EQ(2u, writes.size());
+    telemetryConfig_System.mavlink_position_rate = 10;
+    ASSERT_TRUE(mavlinkTestSetInterval(33, 0));
+    tick(399, false); EXPECT_EQ(2u, writes.size());
+    tick(400, false); ASSERT_EQ(3u, writes.size());
+    EXPECT_EQ(MAVLINK_MSG_ID_GLOBAL_POSITION_INT, decode(writes.back()).msgid);
+}
+
+TEST_F(MavlinkTransport, GlobalPositionCongestionDropsWholeFrameWithoutImmediateRetry)
+{
+    ASSERT_TRUE(mavlinkTestSetInterval(331, UINT32_MAX));
+    ASSERT_TRUE(mavlinkTestSetInterval(248, UINT32_MAX));
+    ASSERT_TRUE(mavlinkTestSetInterval(33, 10));
+    gpsPresent = true; nowUs = 10000; freeBytes = 10;
+    mavlinkTestProcess();
+    EXPECT_TRUE(writes.empty());
+    EXPECT_EQ(1u, mavlinkGetTelemetryStats()->droppedFrames);
+    tick(11, false); EXPECT_TRUE(writes.empty());
+    tick(20, false); ASSERT_EQ(1u, writes.size());
+    EXPECT_EQ(MAVLINK_MSG_ID_GLOBAL_POSITION_INT, decode(writes[0]).msgid);
 }
 TEST_F(MavlinkTransport, CongestionDropsWholeFrameAndDoesNotReplay)
 {
