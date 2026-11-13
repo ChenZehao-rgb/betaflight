@@ -144,6 +144,8 @@ static mavlink_message_t mavMsg;
 static uint8_t mavBuffer[MAVLINK_MAX_PACKET_LEN];
 
 static mavlinkTelemetryStats_t txStats;
+static fcStateSnapshot_t lastOrigin;
+static uint32_t originDeadline;
 
 const mavlinkTelemetryStats_t *mavlinkGetTelemetryStats(void)
 {
@@ -390,7 +392,7 @@ static void mavlinkSendMessageInterval(uint32_t messageId)
     mavlinkSerialWrite(mavBuffer, msgLength);
 }
 
-static void mavlinkSendHeartbeat(void);
+static bool mavlinkSendHeartbeat(void);
 
 static void handleRequestMessage(const mavlink_command_long_t *cmd,
     uint8_t targetSystem, uint8_t targetComponent)
@@ -614,7 +616,194 @@ void configureMAVLinkTelemetryPort(void)
 #endif
 }
 
-static void mavlinkSendHeartbeat(void)
+static bool mavlinkSendSystemStatus(void)
+{
+    uint16_t msgLength;
+
+    uint32_t onboardControlAndSensors = 35843;
+
+    /*
+    onboard_control_sensors_present Bitmask
+    fedcba9876543210
+    1000110000000011    For all   = 35843
+    0001000000000100    With Mag  = 4100
+    0010000000001000    With Baro = 8200
+    0100000000100000    With GPS  = 16416
+    0000001111111111
+    */
+
+    if (sensors(SENSOR_MAG))  onboardControlAndSensors |=  4100;
+    if (sensors(SENSOR_BARO)) onboardControlAndSensors |=  8200;
+    if (sensors(SENSOR_GPS))  onboardControlAndSensors |= 16416;
+
+    uint16_t batteryVoltage = 0;
+    int16_t batteryAmperage = -1;
+    int8_t batteryRemaining = 100;
+
+    if (getBatteryState() < BATTERY_NOT_PRESENT) {
+        batteryVoltage = isBatteryVoltageConfigured() ? getBatteryVoltage() * 10 : batteryVoltage;
+        batteryAmperage = isAmperageConfigured() ? getAmperage() : batteryAmperage;
+        batteryRemaining = isBatteryVoltageConfigured() ? calculateBatteryPercentageRemaining() : batteryRemaining;
+    }
+
+    mavlink_msg_sys_status_pack(MAVLINK_SYSTEM_ID, MAVLINK_COMPONENT_ID, &mavMsg,
+        // onboard_control_sensors_present Bitmask showing which onboard controllers and sensors are present.
+        //Value of 0: not present. Value of 1: present. Indices: 0: 3D gyro, 1: 3D acc, 2: 3D mag, 3: absolute pressure,
+        // 4: differential pressure, 5: GPS, 6: optical flow, 7: computer vision position, 8: laser based position,
+        // 9: external ground-truth (Vicon or Leica). Controllers: 10: 3D angular rate control 11: attitude stabilization,
+        // 12: yaw position, 13: z/altitude control, 14: x/y position control, 15: motor outputs / control
+        onboardControlAndSensors,
+        // onboard_control_sensors_enabled Bitmask showing which onboard controllers and sensors are enabled
+        onboardControlAndSensors,
+        // onboard_control_sensors_health Bitmask showing which onboard controllers and sensors are operational or have an error.
+        onboardControlAndSensors & 1023,
+        // load Maximum usage in percent of the mainloop time, (0%: 0, 100%: 1000) should be always below 1000
+        0,
+        // voltage_battery Battery voltage, in millivolts (1 = 1 millivolt)
+        batteryVoltage,
+        // current_battery Battery current, in 10*milliamperes (1 = 10 milliampere), -1: autopilot does not measure the current
+        batteryAmperage,
+        // battery_remaining Remaining battery energy: (0%: 0, 100%: 100), -1: autopilot estimate the remaining battery
+        batteryRemaining,
+        // drop_rate_comm Communication drops in percent, (0%: 0, 100%: 10'000), (UART, I2C, SPI, CAN), dropped packets on all links (packets that were corrupted on reception on the MAV)
+        0,
+        // errors_comm Communication errors (UART, I2C, SPI, CAN), dropped packets on all links (packets that were corrupted on reception on the MAV)
+        0,
+        // errors_count1 Autopilot-specific errors
+        0,
+        // errors_count2 Autopilot-specific errors
+        0,
+        // errors_count3 Autopilot-specific errors
+        0,
+        // errors_count4 Autopilot-specific errors
+        0,
+        // extended parameters, set to zero
+        0,
+        0,
+        0);
+    msgLength = mavlink_msg_to_send_buffer(mavBuffer, &mavMsg);
+    mavlinkSerialWrite(mavBuffer, msgLength);
+
+    mavlinkSendSystemTime();
+
+    // Packets transmit counter to debug actual data rate
+    static uint32_t transmitCounter = 0;
+    DEBUG_SET(DEBUG_MAVLINK_TELEMETRY, 2, transmitCounter);
+    transmitCounter = (transmitCounter + 1) % 100;
+    return true;
+}
+
+static bool mavlinkSendRCChannelsAndRSSI(void)
+{
+    uint16_t msgLength;
+    mavlink_msg_rc_channels_raw_pack(MAVLINK_SYSTEM_ID, MAVLINK_COMPONENT_ID, &mavMsg,
+        // time_boot_ms Timestamp (milliseconds since system boot)
+        millis(),
+        // port Servo output port (set of 8 outputs = 1 port). Most MAVs will just use one, but this allows to encode more than 8 servos.
+        0,
+        // chan1_raw RC channel 1 value, in microseconds
+        (rxRuntimeState.channelCount >= 1) ? rcData[0] : 0,
+        // chan2_raw RC channel 2 value, in microseconds
+        (rxRuntimeState.channelCount >= 2) ? rcData[1] : 0,
+        // chan3_raw RC channel 3 value, in microseconds
+        (rxRuntimeState.channelCount >= 3) ? rcData[2] : 0,
+        // chan4_raw RC channel 4 value, in microseconds
+        (rxRuntimeState.channelCount >= 4) ? rcData[3] : 0,
+        // chan5_raw RC channel 5 value, in microseconds
+        (rxRuntimeState.channelCount >= 5) ? rcData[4] : 0,
+        // chan6_raw RC channel 6 value, in microseconds
+        (rxRuntimeState.channelCount >= 6) ? rcData[5] : 0,
+        // chan7_raw RC channel 7 value, in microseconds
+        (rxRuntimeState.channelCount >= 7) ? rcData[6] : 0,
+        // chan8_raw RC channel 8 value, in microseconds
+        (rxRuntimeState.channelCount >= 8) ? rcData[7] : 0,
+        // rssi Receive signal strength indicator, 0: 0%, 254: 100%
+        scaleRange(getRssi(), 0, RSSI_MAX_VALUE, 0, 254));
+    msgLength = mavlink_msg_to_send_buffer(mavBuffer, &mavMsg);
+    mavlinkSerialWrite(mavBuffer, msgLength);
+
+    // Packets transmit counter to debug actual data rate
+    static uint32_t transmitCounter = 0;
+    DEBUG_SET(DEBUG_MAVLINK_TELEMETRY, 3, transmitCounter);
+    transmitCounter = (transmitCounter + 1) % 100;
+    return true;
+}
+
+static bool mavlinkSendBatteryStatus(void)
+{
+    uint16_t msgLength;
+
+    uint16_t voltages[MAVLINK_MSG_BATTERY_STATUS_FIELD_VOLTAGES_LEN];
+    uint16_t voltagesExt[MAVLINK_MSG_BATTERY_STATUS_FIELD_VOLTAGES_EXT_LEN];
+    memset(voltages, 0xff, sizeof(voltages));
+    memset(voltagesExt, 0, sizeof(voltagesExt));
+    if (isBatteryVoltageConfigured()) {
+        uint8_t batteryCellCount = getBatteryCellCount();
+        if (batteryCellCount > 0 && telemetryConfig()->report_cell_voltage) {
+            for (int cell=0; cell < batteryCellCount && cell < MAVLINK_MSG_BATTERY_STATUS_FIELD_VOLTAGES_LEN + MAVLINK_MSG_BATTERY_STATUS_FIELD_VOLTAGES_EXT_LEN; cell++) {
+                if (cell < MAVLINK_MSG_BATTERY_STATUS_FIELD_VOLTAGES_LEN) {
+                    voltages[cell] = getBatteryAverageCellVoltage() * 10;
+                } else {
+                    voltagesExt[cell - MAVLINK_MSG_BATTERY_STATUS_FIELD_VOLTAGES_LEN] = getBatteryAverageCellVoltage() * 10;
+                }
+            }
+        } else {
+            voltages[0] = getBatteryVoltage() * 10;
+        }
+    }
+
+    // Battery amperage in centiamps (cA), -1 if not available
+    int16_t batteryAmperage = -1;
+    if (isAmperageConfigured()) {
+        batteryAmperage = getAmperage(); // Already in cA (0.01A)
+    }
+
+    // mAh consumed, -1 if not available
+    int32_t amperageConsumed = -1;
+    if (isAmperageConfigured()) {
+        amperageConsumed = getMAhDrawn(); // This is the key field for "Capa"
+    }
+
+    // Battery percentage remaining
+    int8_t batteryRemaining = -1;
+    if (isBatteryVoltageConfigured()) {
+        batteryRemaining = calculateBatteryPercentageRemaining();
+    }
+
+    // Temperature: INT16_MAX if unknown
+    int16_t temperature = INT16_MAX;
+
+    mavlink_msg_battery_status_pack(
+        MAVLINK_SYSTEM_ID,
+        MAVLINK_COMPONENT_ID,
+        &mavMsg,
+        0,                    // id: Battery ID (0 = main battery)
+        0,                    // battery_function: 0 = MAV_BATTERY_FUNCTION_UNKNOWN
+        0,                    // type: 0 = MAV_BATTERY_TYPE_UNKNOWN (could use MAV_BATTERY_TYPE_LIPO = 1)
+        temperature,          // temperature: INT16_MAX = unknown
+        voltages,             // voltages[10]: Cell voltages in mV
+        batteryAmperage,      // current_battery: Current in cA
+        amperageConsumed,     // current_consumed: mAh drawn (CRITICAL for "Capa")
+        -1,                   // energy_consumed: -1 = not available (could calculate from Wh if needed)
+        batteryRemaining,     // battery_remaining: Percentage 0-100
+        0,                    // time_remaining: 0 = not calculated
+        MAV_BATTERY_CHARGE_STATE_UNDEFINED, // charge_state: 0 = MAV_BATTERY_CHARGE_STATE_UNDEFINED
+        voltagesExt,          // voltages_ext[4]: Cells 11-14, not used
+        0,                    // mode: 0 = normal
+        0                     // fault_bitmask: 0 = no faults
+    );
+
+    msgLength = mavlink_msg_to_send_buffer(mavBuffer, &mavMsg);
+    mavlinkSerialWrite(mavBuffer, msgLength);
+
+    // Packets transmit counter to debug actual data rate
+    static uint32_t transmitCounter = 0;
+    DEBUG_SET(DEBUG_MAVLINK_TELEMETRY, 7, transmitCounter);
+    transmitCounter = (transmitCounter + 1) % 100;
+    return true;
+}
+
+static bool mavlinkSendHeartbeat(void)
 {
     uint16_t msgLength;
 
@@ -695,6 +884,7 @@ static void mavlinkSendHeartbeat(void)
     static uint32_t transmitCounter = 0;
     DEBUG_SET(DEBUG_MAVLINK_TELEMETRY, 6, transmitCounter);
     transmitCounter = (transmitCounter + 1) % 100;
+    return true;
 }
 
 static bool mavlinkSendOdometry(void)
@@ -752,8 +942,8 @@ static bool mavlinkSendGpsGlobalPosition(void)
 }
 #endif
 
-// Periodic streams. Other removed sensor messages cannot be re-enabled by
-// SET_MESSAGE_INTERVAL. Capability/mission/command replies stay on demand.
+// Fused-state streams stay first. Restored standard telemetry uses the existing
+// CLI stream rates; other removed messages remain unavailable.
 static mavlinkTelemetryOutputMessage_t mavTelemetryOutputMessages[] = {
     { .id = MAVLINK_MSG_ID_ODOMETRY, .stream = 0, .updateInterval = BF_ODOMETRY_INTERVAL_MS,
       .updateTime = 0, .sendMessageFunc = mavlinkSendOdometry },
@@ -763,23 +953,63 @@ static mavlinkTelemetryOutputMessage_t mavTelemetryOutputMessages[] = {
     { .id = MAVLINK_MSG_ID_GLOBAL_POSITION_INT, .stream = MAV_DATA_STREAM_POSITION, .updateInterval = UINT32_MAX,
       .updateTime = 0, .sendMessageFunc = mavlinkSendGpsGlobalPosition },
 #endif
+    { .id = MAVLINK_MSG_ID_SYS_STATUS, .stream = MAV_DATA_STREAM_EXTENDED_STATUS, .updateInterval = UINT32_MAX,
+      .updateTime = 0, .sendMessageFunc = mavlinkSendSystemStatus },
+    { .id = MAVLINK_MSG_ID_RC_CHANNELS_RAW, .stream = MAV_DATA_STREAM_RC_CHANNELS, .updateInterval = UINT32_MAX,
+      .updateTime = 0, .sendMessageFunc = mavlinkSendRCChannelsAndRSSI },
+    { .id = MAVLINK_MSG_ID_HEARTBEAT, .stream = MAV_DATA_STREAM_EXTRA2, .updateInterval = UINT32_MAX,
+      .updateTime = 0, .sendMessageFunc = mavlinkSendHeartbeat },
+    { .id = MAVLINK_MSG_ID_BATTERY_STATUS, .stream = MAV_DATA_STREAM_EXTRA3, .updateInterval = UINT32_MAX,
+      .updateTime = 0, .sendMessageFunc = mavlinkSendBatteryStatus },
 };
 #define TELEMETRIES_OUTPUT_MESSAGES_COUNT ARRAYLEN(mavTelemetryOutputMessages)
 
 static uint32_t defaultInterval(uint32_t id)
 {
+    uint32_t rate = 0;
+    switch (id) {
+    case MAVLINK_MSG_ID_ODOMETRY:
+        return BF_ODOMETRY_INTERVAL_MS;
+    case MAVLINK_MSG_ID_V2_EXTENSION:
+        return BF_HEALTH_INTERVAL_MS;
 #ifdef USE_GPS
-    if (id == MAVLINK_MSG_ID_GLOBAL_POSITION_INT) {
-        const uint32_t rate = telemetryConfig()->mavlink_position_rate;
-        return rate ? MAX(1000 / rate, (uint32_t)MIN_MAVLINK_TELEMETRY_UPDATE_INTERVAL_MS) : UINT32_MAX;
-    }
+    case MAVLINK_MSG_ID_GLOBAL_POSITION_INT:
+        rate = telemetryConfig()->mavlink_position_rate;
+        break;
 #endif
-    return id == MAVLINK_MSG_ID_ODOMETRY ? BF_ODOMETRY_INTERVAL_MS : BF_HEALTH_INTERVAL_MS;
+    case MAVLINK_MSG_ID_SYS_STATUS:
+        rate = telemetryConfig()->mavlink_extended_status_rate;
+        break;
+    case MAVLINK_MSG_ID_RC_CHANNELS_RAW:
+        rate = telemetryConfig()->mavlink_rc_channels_rate;
+        break;
+    case MAVLINK_MSG_ID_HEARTBEAT:
+        rate = telemetryConfig()->mavlink_extra2_rate;
+        break;
+    case MAVLINK_MSG_ID_BATTERY_STATUS:
+        rate = telemetryConfig()->mavlink_extra3_rate;
+        break;
+    }
+    return rate ? MAX(1000 / rate, (uint32_t)MIN_MAVLINK_TELEMETRY_UPDATE_INTERVAL_MS) : UINT32_MAX;
 }
 
 static uint32_t minimumInterval(uint32_t id)
 {
-    return id == MAVLINK_MSG_ID_GLOBAL_POSITION_INT ? MIN_MAVLINK_TELEMETRY_UPDATE_INTERVAL_MS : defaultInterval(id);
+    return id == MAVLINK_MSG_ID_ODOMETRY || id == MAVLINK_MSG_ID_V2_EXTENSION ?
+        defaultInterval(id) : MIN_MAVLINK_TELEMETRY_UPDATE_INTERVAL_MS;
+}
+
+static uint32_t initialPhase(uint32_t id)
+{
+    switch (id) {
+    case MAVLINK_MSG_ID_V2_EXTENSION: return 5;
+    case MAVLINK_MSG_ID_GLOBAL_POSITION_INT: return 2;
+    case MAVLINK_MSG_ID_SYS_STATUS: return 3;
+    case MAVLINK_MSG_ID_RC_CHANNELS_RAW: return 4;
+    case MAVLINK_MSG_ID_HEARTBEAT: return 6;
+    case MAVLINK_MSG_ID_BATTERY_STATUS: return 7;
+    default: return 0;
+    }
 }
 
 static void configureMAVLinkOutputMessagesIntervals(void)
@@ -788,9 +1018,8 @@ static void configureMAVLinkOutputMessagesIntervals(void)
     mavlink_set_proto_version(MAVLINK_COMM_0, 2);
     for (unsigned i = 0; i < TELEMETRIES_OUTPUT_MESSAGES_COUNT; ++i) {
         mavTelemetryOutputMessages[i].updateInterval = defaultInterval(mavTelemetryOutputMessages[i].id);
-        // Stagger health by 5ms and GPS by 2ms to keep a 245-byte odometry
-        // frame separate from other frames on a 256-byte UART buffer.
-        const uint32_t phase = mavTelemetryOutputMessages[i].id == MAVLINK_MSG_ID_GLOBAL_POSITION_INT ? 2 : 5*i;
+        // Stagger deadlines around the 245-byte odometry frame on a 256-byte UART buffer.
+        const uint32_t phase = initialPhase(mavTelemetryOutputMessages[i].id);
         const uint32_t interval = mavTelemetryOutputMessages[i].updateInterval;
         mavTelemetryOutputMessages[i].updateTime = now + (interval == UINT32_MAX ? 0 : interval) + phase;
     }
@@ -853,8 +1082,6 @@ static void processMAVLinkTelemetry(void)
     }
     // ID 248 controls health cadence and enables/disables both private types.
     // Origin remains fixed at 1 Hz plus changes, only on otherwise idle slots.
-    static fcStateSnapshot_t lastOrigin;
-    static uint32_t originDeadline;
     const fcStateSnapshot_t *s = positionEstimatorGetSnapshot();
     if (priorityDue || getMessageUpdateInterval(MAVLINK_MSG_ID_V2_EXTENSION) < 0 || !s->present) {
         return;
@@ -927,6 +1154,8 @@ void mavlinkTestInit(serialPort_t *port)
 {
     mavlinkPort = port;
     txStats = (mavlinkTelemetryStats_t){0};
+    lastOrigin = (fcStateSnapshot_t){0};
+    originDeadline = 0;
     configureMAVLinkOutputMessagesIntervals();
 }
 void mavlinkTestProcess(void) { processMAVLinkTelemetry(); }

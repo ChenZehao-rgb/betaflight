@@ -15,7 +15,7 @@ import time
 os.environ['MAVLINK20'] = '1'
 sys.dont_write_bytecode = True
 from pymavlink import mavutil
-from sitl_harness import FdmFeed, Sitl, FDM_PORT, HOME_LAT, HOME_LON, HOME_ALT_M
+from sitl_harness import FdmFeed, RcFeed, Sitl, FDM_PORT, HOME_LAT, HOME_LON, HOME_ALT_M
 
 
 class StaticSensorFeed(FdmFeed):
@@ -74,22 +74,51 @@ def command(link, command_id, *params):
     return acks[-1], responses
 
 
+def standard_rates(data, rc_hz, status_hz):
+    for name, expected in [('RC_CHANNELS_RAW', rc_hz), ('SYS_STATUS', status_hz),
+                           ('HEARTBEAT', 2), ('BATTERY_STATUS', 1)]:
+        messages = data[name]
+        assert len(messages) >= 3, (name, len(messages))
+        observed = ((len(messages) - 1) /
+                    (messages[-1].host_receive_time - messages[0].host_receive_time))
+        assert .9 * expected <= observed <= 1.1 * expected, (name, observed)
+        print(f'{name}={observed:.3f}Hz', flush=True)
+    assert len(data['SYSTEM_TIME']) == len(data['SYS_STATUS'])
+
+
 def main():
     with tempfile.TemporaryDirectory(prefix='bf-odometry-') as directory:
         sitl = Sitl(sys.argv[1], directory)
         feed = StaticSensorFeed()
+        receiver = RcFeed()
+        receiver.set(7, 1950) # Exercise CH8 telemetry while ARM remains low.
         link = None
         try:
             sitl.provision(['feature TELEMETRY', 'feature GPS',
                 'serial 1 512 115200 115200 921600 115200',
                 'set mavlink_pos_rate = 10',
+                'set mavlink_ext_status_rate = 2', 'set mavlink_rc_chan_rate = 1',
+                'set mavlink_extra2_rate = 2', 'set mavlink_extra3_rate = 1',
                 'set msp_override_timeout_ms = 50'])
             feed.start()
+            receiver.start()
             sitl.start()
             link = mavutil.mavlink_connection('tcp:127.0.0.1:5762', dialect='common')
             collect(link, 2)
             data = collect(link, 5)
-            assert set(data) == {'ODOMETRY', 'V2_EXTENSION', 'GLOBAL_POSITION_INT'}, set(data)
+            assert set(data) == {'ODOMETRY', 'V2_EXTENSION', 'GLOBAL_POSITION_INT',
+                                 'RC_CHANNELS_RAW', 'SYS_STATUS', 'SYSTEM_TIME',
+                                 'HEARTBEAT', 'BATTERY_STATUS'}, set(data)
+            standard_rates(data, 1, 2)
+            payload = sitl.msp.request(105)
+            rc = struct.unpack('<' + 'H' * (len(payload) // 2), payload)
+            assert len(rc) >= 8 and rc[4] == 1000 and rc[7] == 1950, rc
+            for message in data['RC_CHANNELS_RAW']:
+                assert message.port == 0
+                channels = tuple(getattr(message, f'chan{i+1}_raw') for i in range(8))
+                assert channels == rc[:8], (channels, rc)
+                assert abs(message.time_boot_ms * 1000 - data['ODOMETRY'][0].time_usec) < 6000000
+            assert all(not m.base_mode & mavutil.mavlink.MAV_MODE_FLAG_SAFETY_ARMED for m in data['HEARTBEAT'])
             odo = data['ODOMETRY']
             assert all(m.message_type in (0xBF01, 0xBF02) for m in data['V2_EXTENSION'])
             h = [health(m) for m in data['V2_EXTENSION'] if m.message_type == 0xBF01]
@@ -128,16 +157,27 @@ def main():
             assert len(paired) > .8*len(h)
             assert all(bytime[m['time']].reset_counter == m['reset']%256 for m in paired)
             print(f'Validated {len(odo)} ODOMETRY, {len(h)} health, {len(paired)} paired state epochs', flush=True)
-            for old_id in [0,1,24,30,35,65,74,105,137,147]:
+            for old_id in [2,24,30,65,74,105,137]:
                 ack, _ = command(link, 511, old_id, 10000)
                 assert ack.result == mavutil.mavlink.MAV_RESULT_DENIED, old_id
-            for msg_id, name, minimum in [(331,'ODOMETRY',10),(248,'V2_EXTENSION',10),(33,'GLOBAL_POSITION_INT',3)]:
+            for msg_id, name, minimum in [(331,'ODOMETRY',10),(248,'V2_EXTENSION',10),(33,'GLOBAL_POSITION_INT',3),
+                                          (0,'HEARTBEAT',1),(1,'SYS_STATUS',1),
+                                          (35,'RC_CHANNELS_RAW',1),(147,'BATTERY_STATUS',1)]:
                 ack, _ = command(link,511,msg_id,-1)
                 assert ack.result == 0
                 assert not collect(link,.4)[name]
                 ack, _ = command(link,511,msg_id,0)
                 assert ack.result == 0
-                assert len(collect(link,.5)[name]) >= minimum
+                assert len(collect(link,1.2 if msg_id in (0,1,35,147) else .5)[name]) >= minimum
+            for msg_id in (35, 1):
+                ack, _ = command(link, 511, msg_id, 40000)
+                assert ack.result == 0
+            data25 = collect(link, 4)
+            standard_rates(data25, 25, 25)
+            odo25 = data25['ODOMETRY']
+            h25 = [health(m) for m in data25['V2_EXTENSION'] if m.message_type == 0xBF01]
+            assert 95 <= rate([m.time_usec for m in odo25]) <= 105
+            assert 45 <= rate([m['time'] for m in h25]) <= 55
             ack, responses = command(link,512,148) # AUTOPILOT_VERSION
             assert ack.result == 0 and responses['AUTOPILOT_VERSION']
             ack, responses = command(link,512,0) # On-demand HEARTBEAT
@@ -164,7 +204,7 @@ def main():
                          (states[-1].host_receive_time - states[0].host_receive_time))
                 assert abs(ratio - 1.) < .02, (clock_rate, ratio)
                 print(f'physics rate={clock_rate}: telemetry/host clock ratio={ratio:.6f}', flush=True)
-            print('PASS: MAVLink2 CRC decode, GLOBAL_POSITION_INT fields/time/rate, state timestamps, rates, health pairing, old-stream denial, disable/restore, capabilities, HEARTBEAT and TIMESYNC', flush=True)
+            print('PASS: MAVLink2 CRC decode, standard telemetry defaults/25Hz, RC/MSP parity, GPS fields/time/rate, state timestamps, health pairing, removed-stream denial, disable/restore, capabilities and TIMESYNC', flush=True)
         except Exception:
             log_path = os.path.join(directory, 'sitl.log')
             if os.path.exists(log_path):
@@ -173,6 +213,7 @@ def main():
         finally:
             if link: link.close()
             feed.shutdown()
+            receiver.shutdown()
             sitl.stop()
 
 

@@ -18,8 +18,13 @@ The CLI permits 921600 for telemetry. This work does not connect/configure a boa
 | 248 | V2_EXTENSION, message_type 0xBF01 | 50 Hz | 20000 us |
 | 248 | V2_EXTENSION, message_type 0xBF02 | 1 Hz + mapping changes | fixed, see below |
 | 33 | GLOBAL_POSITION_INT (USE_GPS builds) | `mavlink_pos_rate` (factory default 2 Hz; 0 disables) | 10000 us |
+| 1 | SYS_STATUS | `mavlink_ext_status_rate` (factory default 2 Hz) | 10000 us |
+| 2 | SYSTEM_TIME | accompanies each SYS_STATUS attempt | no independent periodic interval |
+| 35 | RC_CHANNELS_RAW | `mavlink_rc_chan_rate` (factory default 1 Hz) | 10000 us |
+| 0 | HEARTBEAT | `mavlink_extra2_rate` (factory default 2 Hz) | 10000 us |
+| 147 | BATTERY_STATUS | `mavlink_extra3_rate` (factory default 1 Hz) | 10000 us |
 
-`MAV_CMD_SET_MESSAGE_INTERVAL` supports IDs 331, 248 and, with USE_GPS, 33. Negative disables; zero
+`MAV_CMD_SET_MESSAGE_INTERVAL` supports IDs 331, 248, 0, 1, 35, 147 and, with USE_GPS, 33. Negative disables; zero
 restores default; positive selects an interval clamped to the minimum. For ID 248,
 the requested interval applies to health; disabling 248 disables both private
 types. Origin cadence remains fixed at 1 Hz plus mapping/validity changes. There
@@ -27,20 +32,66 @@ is only one ID-248 stream-table entry and no subtype-specific interval command. 
 intervals above the minimum are rounded down to whole milliseconds. Nonfinite and
 excessive values are denied. `mavlink_pos_rate` controls the default interval of
 GLOBAL_POSITION_INT only; a positive interval command can enable ID 33 even when
-that config rate is zero. Other legacy stream settings remain in PG/CLI for config
-compatibility but do not control this link. Other removed IDs cannot be re-enabled.
+that config rate is zero. The restored standard messages likewise support positive
+interval requests while their config rates are zero. All rate settings in the table
+accept 0 to disable their default stream. `mavlink_extra1_rate` remains inactive;
+other removed IDs cannot be re-enabled.
 
 TIMESYNC/PING, COMMAND_ACK, capability/version/mode queries, and existing command/
 Mission processing remain. HEARTBEAT, SYSTEM_TIME and MISSION_CURRENT are available
 through MAV_CMD_REQUEST_MESSAGE. MISSION_SET_CURRENT still responds with the cursor;
 Mission transfer retries and waypoint-reached events remain. MISSION_CURRENT has
-no periodic broadcast. Generic GCS discovery requiring periodic HEARTBEAT is not
-guaranteed on this dedicated link. MSP control is retained.
+no periodic broadcast. Periodic HEARTBEAT is restored for GCS discovery, alongside
+standard RC, system and battery telemetry. Actual QGC/hardware compatibility remains
+to be tested. MSP control and query support are retained.
 
-Removed periodic senders: SYS_STATUS, RC_CHANNELS_RAW, GPS_RAW_INT,
-GPS_GLOBAL_ORIGIN, HOME_POSITION, ATTITUDE, HEARTBEAT, VFR_HUD,
-BATTERY_STATUS and MISSION_CURRENT. Reference raw HIGHRES_IMU/SCALED_PRESSURE and
+Removed periodic senders: GPS_RAW_INT, GPS_GLOBAL_ORIGIN, HOME_POSITION, ATTITUDE,
+VFR_HUD and MISSION_CURRENT. Reference raw HIGHRES_IMU/SCALED_PRESSURE and
 GPS snapshot hooks/configuration were not ported. Sensor drivers are retained.
+
+## Standard telemetry (restored 2026-11-13)
+
+Field sources and units follow base `6dbc4218f`. RC_CHANNELS_RAW carries the first
+eight `rcData` channels (the same effective values returned by MSP_RC), with zero
+for channels beyond `rxRuntimeState.channelCount`, port 0 and RSSI scaled to 0..254.
+It includes CH5 ARM and CH8 AUTO used by the current local ROS configuration. The
+first four channels may reflect MSP override; these are not exclusively physical
+receiver samples. CH9 and above are not exported by this message. Its timestamp is
+`millis()` at send time, not the physical RX acquisition time or evidence of RX health.
+
+SYS_STATUS preserves the original sensor masks, zero load/error placeholders and
+battery fields. It is **not equivalent to MSP_STATUS_EX**: it does not export its
+complete mode bits, arming-disable reasons or profile indices. The original absent-
+battery defaults remain voltage 0, current -1 and remaining 100; do not interpret
+the last value as proof of a connected, charged battery. SYSTEM_TIME accompanies
+SYS_STATUS and remains available on demand, with no independent periodic interval.
+
+BATTERY_STATUS preserves pack-voltage versus average-cell reporting controlled by
+`report_cell_voltage`, voltage in mV, current in cA, consumed charge in mAh and
+remaining percentage. Unknown voltage entries use UINT16_MAX (extension entries 0),
+unknown current/consumption/remaining use -1 and unknown temperature uses INT16_MAX.
+Cell values are average-cell estimates, not individual measured cell voltages.
+HEARTBEAT retains the existing vehicle type, mode, armed and failsafe mapping.
+
+Initial phase offsets are SYS_STATUS 3 ms, RC 4 ms, HEARTBEAT 6 ms and battery 7 ms;
+ODOMETRY/health remain first in the stream table. Whole-frame nonblocking writes
+and skipped missed deadlines apply to all restored streams. Factory RC is still
+only 1 Hz; before a later ROS migration, configure the desired rate, for example
+`set mavlink_rc_chan_rate = 25` and `set mavlink_ext_status_rate = 25`. No ROS nodes,
+authority checks, FC config validation or MSP query policy are changed by this work.
+
+Validation (2026-11-13): 24 MAVLink transport/codec tests, 1 clock test, 10 Mission
+tests and 2 MSP override tests passed with GCC (37 total). The 256-byte TX model at
+921600/8N1 retained 100 Hz ODOMETRY and 50 Hz health with RC/status configured at
+25 Hz, without dropped frames. IFLIGHT_BLITZ_H7_PRO and MAVLink-enabled SITL builds
+passed. SITL defaults measured RC 1.005 Hz, SYS_STATUS 2.010 Hz, HEARTBEAT 2.011 Hz
+and battery 1.006 Hz; default-load ODOMETRY/health measured 99.090/50.246 Hz.
+Requested 25 Hz RC/status measured 25.165/25.144 Hz, while ODOMETRY/health remained
+within the harness's 95..105/45..55 Hz acceptance ranges. RC values matched MSP_RC,
+including CH5 low and CH8 high; disable/restore, removed-message denial, capabilities,
+clock-rate changes and TIMESYNC checks passed. Congestion is covered by the unit
+TX-buffer model, not physical UART measurement. No hardware flash, QGC session or
+flight validation was performed.
 
 ## GLOBAL_POSITION_INT fields (restored 2026-11-12)
 
@@ -283,7 +334,8 @@ ODOMETRY <=233 payload+12 framing=245 bytes. Used health payload is <=73+12=85 b
 on wire (266 bytes if all 249 extension payload bytes were used). Default bound:
 `245*100 + 85*50 = 28750 bytes/s`, **287500 bit/s or 31.2% of 921600** at 8N1.
 Full 266-byte health would yield 41.0%. These are theoretical capacity bounds.
-These figures exclude origin metadata and the restored GLOBAL_POSITION_INT,
+These figures exclude origin metadata, standard RC/system/battery/heartbeat telemetry
+and the restored GLOBAL_POSITION_INT,
 which adds up to 40 bytes per frame (80 bytes/s at the factory 2 Hz default).
 Signing is not enabled; its 13 bytes would make ODOMETRY exceed a 256-byte TX buffer.
 
@@ -354,7 +406,7 @@ performance. ROS subscriber integration and real hardware validation remain sepa
 | `src/main/rx/msp.c` | Port configurable freshness check, including explicit 50ms setting and zero/invalid handling. |
 | `src/main/sensors/compass.c` | Track successful mag read time and add separate compassIsHeadingFresh(); retain original control predicate. |
 | `src/main/sensors/compass.h` | Declare read-only compassIsHeadingFresh(). |
-| `src/main/telemetry/mavlink.c` | Replace old periodic senders with two streams; preserve command/Mission handling; on-demand discovery; shared v2 TX sequence, TIMESYNC epoch, whole-frame TX/drop/latency metrics, interval validation. |
+| `src/main/telemetry/mavlink.c` | Fused-state streams plus restored GPS/RC/system/battery/heartbeat; preserve command/Mission handling; shared v2 TX sequence, TIMESYNC epoch, whole-frame TX/drop/latency metrics and interval validation. |
 | `src/main/telemetry/mavlink.h` | Declare TX diagnostics and pending-sample send callback contract. |
 | `src/main/telemetry/mavlink_mission.c` | Remove periodic MISSION_CURRENT; retain on-demand cursor, transfer retries and reached events. |
 | `src/main/telemetry/mavlink_mission.h` | Expose mavMissionSendCurrent() for query response. |

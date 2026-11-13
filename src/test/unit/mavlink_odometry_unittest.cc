@@ -1,4 +1,5 @@
 #include <gtest/gtest.h>
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <vector>
@@ -7,6 +8,10 @@ extern "C" {
 #include "drivers/serial.h"
 #include "fc/runtime_config.h"
 #include "flight/imu.h"
+#include "flight/mixer.h"
+#include "rx/rx.h"
+#include "sensors/battery.h"
+#include "build/debug.h"
 #include "io/gps.h"
 #include "sensors/sensors.h"
 #include "telemetry/telemetry.h"
@@ -24,14 +29,42 @@ void mavlinkTestTimesync(const mavlink_message_t *msg);
 
 static uint32_t nowUs, freeBytes;
 static bool gpsPresent;
+static uint32_t sensorMask;
+static bool voltageConfigured, currentConfigured, failsafeActive;
+static batteryState_e batteryState;
+static uint16_t batteryVoltage, averageCellVoltage, rssi;
+static uint8_t batteryCells, batteryRemaining;
+static int32_t batteryCurrent, consumedMah;
 static int32_t estimatedAltitudeCm;
 static fcStateSnapshot_t state;
 static std::vector<std::vector<uint8_t>> writes;
+static std::vector<uint32_t> writeTimes;
 extern "C" {
 gpsSolutionData_t gpsSol;
 attitudeEulerAngles_t attitude;
 telemetryConfig_t telemetryConfig_System;
-bool sensors(uint32_t mask) { return gpsPresent && (mask & SENSOR_GPS); }
+mixerConfig_t mixerConfig_System;
+rxRuntimeState_t rxRuntimeState;
+float rcData[MAX_SUPPORTED_RC_CHANNEL_COUNT];
+uint8_t armingFlags, debugMode;
+uint16_t flightModeFlags;
+int16_t debug[DEBUG16_VALUE_COUNT];
+bool sensors(uint32_t mask) { return ((sensorMask | (gpsPresent ? SENSOR_GPS : 0)) & mask) != 0; }
+bool failsafeIsActive(void) { return failsafeActive; }
+batteryState_e getBatteryState(void) { return batteryState; }
+bool isBatteryVoltageConfigured(void) { return voltageConfigured; }
+bool isAmperageConfigured(void) { return currentConfigured; }
+uint16_t getBatteryVoltage(void) { return batteryVoltage; }
+uint16_t getBatteryAverageCellVoltage(void) { return averageCellVoltage; }
+uint8_t getBatteryCellCount(void) { return batteryCells; }
+uint8_t calculateBatteryPercentageRemaining(void) { return batteryRemaining; }
+int32_t getAmperage(void) { return batteryCurrent; }
+int32_t getMAhDrawn(void) { return consumedMah; }
+uint16_t getRssi(void) { return rssi; }
+int32_t scaleRange(int32_t x, int32_t srcFrom, int32_t srcTo, int32_t destFrom, int32_t destTo)
+{
+    return (x - srcFrom) * (destTo - destFrom) / (srcTo - srcFrom) + destFrom;
+}
 int32_t getEstimatedAltitudeCm(void) { return estimatedAltitudeCm; }
 timeUs_t micros(void) { return nowUs; }
 timeMs_t millis(void) { return nowUs / 1000; }
@@ -40,6 +73,7 @@ void serialWriteBuf(serialPort_t *, const uint8_t *data, int count)
 {
     EXPECT_LE(unsigned(count), freeBytes);
     writes.emplace_back(data, data + count);
+    writeTimes.push_back(nowUs / 1000);
     freeBytes -= count;
 }
 const fcStateSnapshot_t *positionEstimatorGetSnapshot(void) { return &state; }
@@ -231,18 +265,215 @@ class MavlinkTransport : public ::testing::Test {
 protected:
     serialPort_t port = {};
     void SetUp() override {
-        nowUs = 0; freeBytes = 256; writes.clear(); state = sample();
+        nowUs = 0; freeBytes = 256; writes.clear(); writeTimes.clear(); state = sample();
         gpsPresent = false; gpsSol = {}; attitude = {}; estimatedAltitudeCm = 0;
+        sensorMask = 0; voltageConfigured = currentConfigured = failsafeActive = false;
+        batteryState = BATTERY_NOT_PRESENT; batteryVoltage = averageCellVoltage = rssi = 0;
+        batteryCells = batteryRemaining = 0; batteryCurrent = consumedMah = 0;
+        armingFlags = flightModeFlags = 0; mixerConfig_System = {}; mixerConfig_System.mixerMode = MIXER_QUADX;
+        rxRuntimeState = {}; std::memset(rcData, 0, sizeof(rcData));
         telemetryConfig_System = {}; telemetryConfig_System.mavlink_position_rate = 2;
         state.sequence = 0; state.present = false;
         mavlinkTestInit(&port);
     }
-    void tick(unsigned ms, bool update = true) {
-        nowUs = ms*1000; freeBytes = 256;
+    void tick(unsigned ms, bool update = true, bool resetBuffer = true) {
+        nowUs = ms*1000;
+        if (resetBuffer) freeBytes = 256;
         if (update && ms%10 == 0) { state.present = true; ++state.sequence; state.timeUs = mavlinkTimeUs(nowUs); }
         mavlinkTestProcess();
     }
+    std::vector<mavlink_message_t> messages(uint32_t id) {
+        std::vector<mavlink_message_t> result;
+        for (const auto &wire : writes) {
+            const auto m = decode(wire);
+            if (m.msgid == id) result.push_back(m);
+        }
+        return result;
+    }
+    std::vector<uint32_t> times(uint32_t id) {
+        std::vector<uint32_t> result;
+        for (unsigned i = 0; i < writes.size(); ++i) {
+            if (decode(writes[i]).msgid == id) result.push_back(writeTimes[i]);
+        }
+        return result;
+    }
 };
+
+TEST_F(MavlinkTransport, RestoredDefaultsAndInitialPhases)
+{
+    telemetryConfig_System.mavlink_extended_status_rate = 2;
+    telemetryConfig_System.mavlink_rc_channels_rate = 1;
+    telemetryConfig_System.mavlink_extra2_rate = 2;
+    telemetryConfig_System.mavlink_extra3_rate = 1;
+    mavlinkTestInit(&port);
+    for (unsigned ms = 0; ms <= 2007; ++ms) tick(ms);
+    EXPECT_EQ((std::vector<uint32_t>{503, 1003, 1503, 2003}), times(1));
+    EXPECT_EQ(times(1), times(2)); // SYSTEM_TIME accompanies SYS_STATUS.
+    EXPECT_EQ((std::vector<uint32_t>{1004, 2004}), times(35));
+    EXPECT_EQ((std::vector<uint32_t>{506, 1006, 1506, 2006}), times(0));
+    EXPECT_EQ((std::vector<uint32_t>{1007, 2007}), times(147));
+    EXPECT_EQ(0u, mavlinkGetTelemetryStats()->droppedFrames);
+}
+
+TEST_F(MavlinkTransport, RcReportsEightEffectiveChannelsIncludingArmAndAuto)
+{
+    rxRuntimeState.channelCount = 12;
+    for (unsigned i = 0; i < 12; ++i) rcData[i] = 1100 + 50 * i;
+    rcData[4] = 1900; rcData[7] = 2000; // ARM CH5, AUTO CH8.
+    rssi = RSSI_MAX_VALUE;
+    ASSERT_TRUE(mavlinkTestSetInterval(35, 10));
+    tick(10, false);
+    auto list = messages(35);
+    ASSERT_EQ(1u, list.size());
+    mavlink_rc_channels_raw_t rc;
+    mavlink_msg_rc_channels_raw_decode(&list[0], &rc);
+    EXPECT_EQ(10u, rc.time_boot_ms); EXPECT_EQ(0, rc.port); EXPECT_EQ(254, rc.rssi);
+    const uint16_t channels[] = {rc.chan1_raw, rc.chan2_raw, rc.chan3_raw, rc.chan4_raw,
+        rc.chan5_raw, rc.chan6_raw, rc.chan7_raw, rc.chan8_raw};
+    for (unsigned i = 0; i < 8; ++i) EXPECT_EQ(rcData[i], channels[i]);
+    rxRuntimeState.channelCount = 4;
+    tick(20, false);
+    list = messages(35);
+    ASSERT_EQ(2u, list.size());
+    mavlink_msg_rc_channels_raw_decode(&list.back(), &rc);
+    EXPECT_EQ(1100, rc.chan1_raw); EXPECT_EQ(1250, rc.chan4_raw);
+    EXPECT_EQ(0, rc.chan5_raw); EXPECT_EQ(0, rc.chan8_raw);
+}
+
+TEST_F(MavlinkTransport, SystemStatusPreservesBaselineMasksBatteryAndSystemTime)
+{
+    sensorMask = SENSOR_MAG | SENSOR_BARO; gpsPresent = true;
+    batteryState = BATTERY_OK; voltageConfigured = currentConfigured = true;
+    batteryVoltage = 2400; batteryCurrent = 1234; batteryRemaining = 73;
+    ASSERT_TRUE(mavlinkTestSetInterval(1, 10));
+    tick(10, false);
+    auto list = messages(1);
+    ASSERT_EQ(1u, list.size());
+    mavlink_sys_status_t sys;
+    mavlink_msg_sys_status_decode(&list.back(), &sys);
+    EXPECT_EQ(35843u | 4100u | 8200u | 16416u, sys.onboard_control_sensors_present);
+    EXPECT_EQ(sys.onboard_control_sensors_present, sys.onboard_control_sensors_enabled);
+    EXPECT_EQ(sys.onboard_control_sensors_present & 1023u, sys.onboard_control_sensors_health);
+    EXPECT_EQ(0, sys.load); EXPECT_EQ(24000, sys.voltage_battery);
+    EXPECT_EQ(1234, sys.current_battery); EXPECT_EQ(73, sys.battery_remaining);
+    auto clocks = messages(2);
+    ASSERT_EQ(1u, clocks.size());
+    mavlink_system_time_t clock;
+    mavlink_msg_system_time_decode(&clocks.back(), &clock);
+    EXPECT_EQ(10u, clock.time_boot_ms); EXPECT_EQ(0u, clock.time_unix_usec);
+    batteryState = BATTERY_NOT_PRESENT;
+    tick(20, false);
+    list = messages(1);
+    mavlink_msg_sys_status_decode(&list.back(), &sys);
+    EXPECT_EQ(0, sys.voltage_battery); EXPECT_EQ(-1, sys.current_battery);
+    EXPECT_EQ(100, sys.battery_remaining); // Original SYS_STATUS absent-battery default.
+}
+
+TEST_F(MavlinkTransport, BatteryPreservesUnitsCellModesAndUnknownSentinels)
+{
+    voltageConfigured = currentConfigured = true;
+    batteryVoltage = 2400; averageCellVoltage = 400; batteryCells = 6;
+    batteryCurrent = 1234; consumedMah = 456; batteryRemaining = 73;
+    ASSERT_TRUE(mavlinkTestSetInterval(147, 10));
+    tick(10, false);
+    auto list = messages(147);
+    ASSERT_EQ(1u, list.size());
+    mavlink_battery_status_t b;
+    mavlink_msg_battery_status_decode(&list.back(), &b);
+    EXPECT_EQ(24000, b.voltages[0]);
+    for (unsigned i = 1; i < 10; ++i) EXPECT_EQ(UINT16_MAX, b.voltages[i]);
+    EXPECT_EQ(1234, b.current_battery); EXPECT_EQ(456, b.current_consumed);
+    EXPECT_EQ(73, b.battery_remaining); EXPECT_EQ(INT16_MAX, b.temperature);
+    EXPECT_EQ(-1, b.energy_consumed);
+    telemetryConfig_System.report_cell_voltage = true;
+    tick(20, false);
+    list = messages(147); mavlink_msg_battery_status_decode(&list.back(), &b);
+    for (unsigned i = 0; i < 10; ++i) EXPECT_EQ(i < 6 ? 4000 : UINT16_MAX, b.voltages[i]);
+    for (unsigned i = 0; i < 4; ++i) EXPECT_EQ(0, b.voltages_ext[i]);
+    batteryCells = 14;
+    tick(30, false);
+    list = messages(147); mavlink_msg_battery_status_decode(&list.back(), &b);
+    for (unsigned i = 0; i < 10; ++i) EXPECT_EQ(4000, b.voltages[i]);
+    for (unsigned i = 0; i < 4; ++i) EXPECT_EQ(4000, b.voltages_ext[i]);
+    voltageConfigured = currentConfigured = false;
+    tick(40, false);
+    list = messages(147); mavlink_msg_battery_status_decode(&list.back(), &b);
+    for (unsigned i = 0; i < 10; ++i) EXPECT_EQ(UINT16_MAX, b.voltages[i]);
+    for (unsigned i = 0; i < 4; ++i) EXPECT_EQ(0, b.voltages_ext[i]);
+    EXPECT_EQ(-1, b.current_battery); EXPECT_EQ(-1, b.current_consumed);
+    EXPECT_EQ(-1, b.battery_remaining);
+}
+
+TEST_F(MavlinkTransport, HeartbeatReportsDisarmedArmedAndFailsafe)
+{
+    ASSERT_TRUE(mavlinkTestSetInterval(0, 10));
+    for (unsigned ms : {10u, 20u, 30u}) {
+        armingFlags = ms == 10 ? 0 : ARMED;
+        failsafeActive = ms == 30;
+        tick(ms, false);
+    }
+    auto list = messages(0);
+    ASSERT_EQ(3u, list.size());
+    for (unsigned i = 0; i < list.size(); ++i) {
+        mavlink_heartbeat_t h;
+        mavlink_msg_heartbeat_decode(&list[i], &h);
+        EXPECT_EQ(MAV_TYPE_QUADROTOR, h.type); EXPECT_EQ(MAV_AUTOPILOT_GENERIC, h.autopilot);
+        EXPECT_EQ(i != 0, bool(h.base_mode & MAV_MODE_FLAG_SAFETY_ARMED));
+        EXPECT_EQ(i == 0 ? MAV_STATE_STANDBY : i == 1 ? MAV_STATE_ACTIVE : MAV_STATE_CRITICAL, h.system_status);
+    }
+}
+
+TEST_F(MavlinkTransport, RestoredStreamsClampDisableRestoreSkipAndDropWithoutRetry)
+{
+    const unsigned ids[] = {0, 1, 35, 147};
+    ASSERT_TRUE(mavlinkTestSetInterval(331, UINT32_MAX));
+    ASSERT_TRUE(mavlinkTestSetInterval(248, UINT32_MAX));
+    for (auto id : ids) ASSERT_TRUE(mavlinkTestSetInterval(id, 1));
+    tick(9, false);
+    EXPECT_TRUE(writes.empty());
+    tick(10, false);
+    for (auto id : ids) EXPECT_EQ(1u, messages(id).size());
+    for (auto id : ids) ASSERT_TRUE(mavlinkTestSetInterval(id, UINT32_MAX));
+    tick(20, false);
+    for (auto id : ids) EXPECT_EQ(1u, messages(id).size());
+    for (auto id : ids) ASSERT_TRUE(mavlinkTestSetInterval(id, 0)); // Config rates are zero.
+    tick(30, false);
+    for (auto id : ids) EXPECT_EQ(1u, messages(id).size());
+    telemetryConfig_System.mavlink_extended_status_rate = telemetryConfig_System.mavlink_rc_channels_rate = 25;
+    telemetryConfig_System.mavlink_extra2_rate = telemetryConfig_System.mavlink_extra3_rate = 25;
+    for (auto id : ids) ASSERT_TRUE(mavlinkTestSetInterval(id, 0));
+    tick(69, false);
+    for (auto id : ids) EXPECT_EQ(1u, messages(id).size());
+    tick(70, false);
+    for (auto id : ids) EXPECT_EQ(2u, messages(id).size());
+    nowUs = 350000; freeBytes = 10;
+    mavlinkTestProcess(); // Missed slots produce one attempt each, no burst or partial frame.
+    for (auto id : ids) EXPECT_EQ(2u, messages(id).size());
+    EXPECT_EQ(5u, mavlinkGetTelemetryStats()->droppedFrames); // SYS_STATUS also attempts SYSTEM_TIME.
+    freeBytes = 256; mavlinkTestProcess();
+    tick(389, false);
+    for (auto id : ids) EXPECT_EQ(2u, messages(id).size());
+    tick(390, false);
+    for (auto id : ids) EXPECT_EQ(3u, messages(id).size());
+}
+
+TEST_F(MavlinkTransport, RcAndStatus25HzFit921600BufferAlongsideFusedState)
+{
+    telemetryConfig_System.mavlink_extended_status_rate = telemetryConfig_System.mavlink_rc_channels_rate = 25;
+    telemetryConfig_System.mavlink_extra2_rate = 2; telemetryConfig_System.mavlink_extra3_rate = 1;
+    gpsPresent = true;
+    mavlinkTestInit(&port);
+    for (unsigned ms = 0; ms <= 5000; ++ms) {
+        // 921600 baud, 8N1, 256-byte TX capacity; no instantaneous full-buffer reset.
+        if (ms) freeBytes = std::min(256u, freeBytes + ms * 92160 / 1000 - (ms - 1) * 92160 / 1000);
+        tick(ms, true, false);
+    }
+    const auto stats = mavlinkGetTelemetryStats();
+    EXPECT_EQ(500u, stats->odometryFrames); EXPECT_EQ(249u, stats->healthFrames);
+    EXPECT_EQ(0u, stats->droppedFrames);
+    EXPECT_EQ(124u, messages(35).size()); EXPECT_EQ(124u, messages(1).size());
+    EXPECT_EQ(9u, messages(0).size()); EXPECT_EQ(4u, messages(147).size());
+}
 TEST_F(MavlinkTransport, Actual100And50HzWithIdleSlotOrigin)
 {
     for (unsigned ms=0; ms<=1000; ++ms) tick(ms);
@@ -265,7 +496,7 @@ TEST_F(MavlinkTransport, Actual100And50HzWithIdleSlotOrigin)
         }
     }
     EXPECT_EQ(100u, odo); EXPECT_EQ(49u, health); EXPECT_EQ(1u, origin);
-    for (auto id : {0,1,24,30,35,65,74,105,137,147}) EXPECT_FALSE(mavlinkTestSetInterval(id,10));
+    for (auto id : {2,24,30,65,74,105,137}) EXPECT_FALSE(mavlinkTestSetInterval(id,10));
     EXPECT_TRUE(mavlinkTestSetInterval(331, UINT32_MAX));
     const auto count=stats->odometryFrames;
     for (unsigned ms=1001; ms<=1100; ++ms) tick(ms);
