@@ -14,7 +14,10 @@ extern "C" {
 #include "build/debug.h"
 #include "io/gps.h"
 #include "sensors/sensors.h"
+#include "sensors/acceleration.h"
+#include "sensors/gyro.h"
 #include "telemetry/telemetry.h"
+#include "telemetry/mavlink.h"
 #include "telemetry/mavlink_odometry.h"
 #include "telemetry/mavlink_time.h"
 #pragma GCC diagnostic push
@@ -30,6 +33,7 @@ void mavlinkTestTimesync(const mavlink_message_t *msg);
 static uint32_t nowUs, freeBytes;
 static bool gpsPresent;
 static uint32_t sensorMask;
+static uint32_t gyroSequence;
 static bool voltageConfigured, currentConfigured, failsafeActive;
 static batteryState_e batteryState;
 static uint16_t batteryVoltage, averageCellVoltage, rssi;
@@ -41,6 +45,9 @@ static std::vector<std::vector<uint8_t>> writes;
 static std::vector<uint32_t> writeTimes;
 extern "C" {
 gpsSolutionData_t gpsSol;
+acc_t acc;
+gyro_t gyro;
+uint32_t gyroGetFilteredSequence(void) { return gyroSequence; }
 attitudeEulerAngles_t attitude;
 telemetryConfig_t telemetryConfig_System;
 mixerConfig_t mixerConfig_System;
@@ -268,6 +275,7 @@ protected:
         nowUs = 0; freeBytes = 256; writes.clear(); writeTimes.clear(); state = sample();
         gpsPresent = false; gpsSol = {}; attitude = {}; estimatedAltitudeCm = 0;
         sensorMask = 0; voltageConfigured = currentConfigured = failsafeActive = false;
+        acc = {}; gyro = {}; ++gyroSequence; // Keep the mock producer sequence monotonic across tests.
         batteryState = BATTERY_NOT_PRESENT; batteryVoltage = averageCellVoltage = rssi = 0;
         batteryCells = batteryRemaining = 0; batteryCurrent = consumedMah = 0;
         armingFlags = flightModeFlags = 0; mixerConfig_System = {}; mixerConfig_System.mixerMode = MIXER_QUADX;
@@ -298,6 +306,117 @@ protected:
         return result;
     }
 };
+
+TEST_F(MavlinkTransport, ImuSnapshotUsesAcquisitionTimeSiUnitsAndFrdAxes)
+{
+    sensorMask = SENSOR_ACC;
+    ASSERT_TRUE(mavlinkTestSetInterval(331, UINT32_MAX));
+    ASSERT_TRUE(mavlinkTestSetInterval(248, UINT32_MAX));
+    ASSERT_TRUE(mavlinkTestSetInterval(105, 2));
+    nowUs = 1234;
+    acc.dev.acc_1G_rec = 1.0f / 2048;
+    acc.accADC.x = 2048; acc.accADC.y = -1024; acc.accADC.z = 4096;
+    gyro.gyroADCf[0] = 90; gyro.gyroADCf[1] = -180; gyro.gyroADCf[2] = 45;
+    ++gyroSequence;
+    const auto acquisitionTime = mavlinkTimeUs(nowUs);
+    mavlinkCaptureImu();
+    // Later changes must not alter the captured sample.
+    acc.accADC.x = 0; gyro.gyroADCf[0] = 0;
+    tick(2, false);
+    auto frames = messages(105);
+    ASSERT_EQ(1u, frames.size());
+    mavlink_highres_imu_t imu;
+    mavlink_msg_highres_imu_decode(&frames[0], &imu);
+    EXPECT_EQ(acquisitionTime, imu.time_usec);
+    EXPECT_FLOAT_EQ(9.80665f, imu.xacc); EXPECT_FLOAT_EQ(4.903325f, imu.yacc);
+    EXPECT_FLOAT_EQ(-19.6133f, imu.zacc);
+    EXPECT_NEAR(M_PI / 2, imu.xgyro, 1e-6); EXPECT_NEAR(M_PI, imu.ygyro, 1e-6);
+    EXPECT_NEAR(-M_PI / 4, imu.zgyro, 1e-6);
+    EXPECT_EQ(0x3f, imu.fields_updated); EXPECT_EQ(0, imu.id);
+    EXPECT_EQ(0, imu.xmag); EXPECT_EQ(0, imu.ymag); EXPECT_EQ(0, imu.zmag);
+    EXPECT_EQ(0, imu.abs_pressure); EXPECT_EQ(0, imu.diff_pressure);
+    EXPECT_EQ(0, imu.pressure_alt); EXPECT_EQ(0, imu.temperature);
+    tick(4, false);
+    EXPECT_EQ(1u, messages(105).size()); // Never retransmit a held snapshot.
+    mavlinkCaptureImu(); // New acceleration with the same filtered gyro sample.
+    tick(6, false);
+    frames = messages(105);
+    ASSERT_EQ(2u, frames.size());
+    EXPECT_EQ(7, mavlink_msg_highres_imu_get_fields_updated(&frames.back()));
+}
+
+TEST_F(MavlinkTransport, ImuDefaultOffConfigRateAndRuntimeDisableRestore)
+{
+    sensorMask = SENSOR_ACC;
+    mavlinkCaptureImu();
+    tick(20, false);
+    EXPECT_TRUE(messages(105).empty());
+    telemetryConfig_System.mavlink_imu_rate = 100;
+    ASSERT_TRUE(mavlinkTestSetInterval(105, 0));
+    tick(29, false); EXPECT_TRUE(messages(105).empty());
+    tick(30, false); EXPECT_EQ(1u, messages(105).size());
+    ASSERT_TRUE(mavlinkTestSetInterval(105, UINT32_MAX));
+    mavlinkCaptureImu(); tick(40, false);
+    EXPECT_EQ(1u, messages(105).size());
+    ASSERT_TRUE(mavlinkTestSetInterval(105, 0));
+    tick(50, false); EXPECT_EQ(2u, messages(105).size());
+    telemetryConfig_System.mavlink_imu_rate = 0;
+    ASSERT_TRUE(mavlinkTestSetInterval(105, 0));
+    mavlinkCaptureImu(); tick(60, false);
+    EXPECT_EQ(2u, messages(105).size());
+    ASSERT_TRUE(mavlinkTestSetInterval(105, 1)); // Positive command enables; clamps to 2 ms.
+    tick(61, false); EXPECT_EQ(2u, messages(105).size());
+    tick(62, false); EXPECT_EQ(3u, messages(105).size());
+    sensorMask = 0;
+    mavlinkCaptureImu(); tick(64, false);
+    EXPECT_EQ(3u, messages(105).size());
+}
+
+TEST_F(MavlinkTransport, Imu500HzAlongsideFusedStateAndStandardTelemetry)
+{
+    telemetryConfig_System.mavlink_imu_rate = 500;
+    telemetryConfig_System.mavlink_extended_status_rate = telemetryConfig_System.mavlink_rc_channels_rate = 25;
+    telemetryConfig_System.mavlink_extra2_rate = 2; telemetryConfig_System.mavlink_extra3_rate = 1;
+    sensorMask = SENSOR_ACC;
+    mavlinkTestInit(&port);
+    for (unsigned ms = 0; ms <= 5000; ++ms) {
+        nowUs = ms * 1000;
+        ++gyroSequence;
+        mavlinkCaptureImu();
+        if (ms) freeBytes = std::min(256u, freeBytes + ms * 92160 / 1000 - (ms - 1) * 92160 / 1000);
+        tick(ms, true, false);
+    }
+    EXPECT_EQ(2499u, messages(105).size()); // First deadline is 2 + 1 ms.
+    EXPECT_EQ(500u, mavlinkGetTelemetryStats()->odometryFrames);
+    EXPECT_EQ(249u, mavlinkGetTelemetryStats()->healthFrames);
+    EXPECT_EQ(0u, mavlinkGetTelemetryStats()->droppedFrames);
+    const auto frames = messages(105);
+    for (unsigned i = 1; i < frames.size(); ++i) {
+        EXPECT_EQ(2000u, mavlink_msg_highres_imu_get_time_usec(&frames[i]) -
+                         mavlink_msg_highres_imu_get_time_usec(&frames[i - 1]));
+    }
+}
+
+TEST_F(MavlinkTransport, ImuCongestionDropsWholeFrameAndKeepsUpdateFlags)
+{
+    sensorMask = SENSOR_ACC;
+    ASSERT_TRUE(mavlinkTestSetInterval(331, UINT32_MAX));
+    ASSERT_TRUE(mavlinkTestSetInterval(248, UINT32_MAX));
+    ASSERT_TRUE(mavlinkTestSetInterval(105, 2));
+    ++gyroSequence;
+    mavlinkCaptureImu();
+    freeBytes = 10;
+    tick(2, false, false);
+    EXPECT_TRUE(writes.empty());
+    EXPECT_EQ(1u, mavlinkGetTelemetryStats()->droppedFrames);
+    freeBytes = 256;
+    mavlinkTestProcess();
+    EXPECT_TRUE(writes.empty()); // No immediate retry or catch-up burst.
+    tick(4, false);
+    const auto frames = messages(105);
+    ASSERT_EQ(1u, frames.size());
+    EXPECT_EQ(0x3f, mavlink_msg_highres_imu_get_fields_updated(&frames[0]));
+}
 
 TEST_F(MavlinkTransport, RestoredDefaultsAndInitialPhases)
 {
@@ -496,7 +615,7 @@ TEST_F(MavlinkTransport, Actual100And50HzWithIdleSlotOrigin)
         }
     }
     EXPECT_EQ(100u, odo); EXPECT_EQ(49u, health); EXPECT_EQ(1u, origin);
-    for (auto id : {2,24,30,65,74,105,137}) EXPECT_FALSE(mavlinkTestSetInterval(id,10));
+    for (auto id : {2,24,30,65,74,137}) EXPECT_FALSE(mavlinkTestSetInterval(id,10));
     EXPECT_TRUE(mavlinkTestSetInterval(331, UINT32_MAX));
     const auto count=stats->odometryFrames;
     for (unsigned ms=1001; ms<=1100; ++ms) tick(ms);

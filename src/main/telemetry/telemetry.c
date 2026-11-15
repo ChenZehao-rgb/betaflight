@@ -88,6 +88,7 @@ PG_RESET_TEMPLATE(telemetryConfig_t, telemetryConfig,
     .mavlink_extra2_rate = 2,
     .mavlink_extra3_rate = 1,
     .crsf_tlm_accgyro = 0,
+    .mavlink_imu_rate = 0,
 );
 
 void telemetryInit(void)

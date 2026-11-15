@@ -157,6 +157,29 @@ static uint64_t mavlinkBootTimeUs(void)
     return mavlinkTimeUs((uint32_t)micros());
 }
 
+#ifdef USE_ACC
+static struct {
+    uint64_t time;
+    uint32_t sequence;
+    uint32_t gyroSequence;
+    float acceleration[3];
+    float rate[3];
+} imuSnapshot;
+
+void mavlinkCaptureImu(void)
+{
+    // Cooperative tasks: capture after alignment, trims and accelerometer LPF.
+    // Use the same extended boot clock as ODOMETRY and TIMESYNC.
+    imuSnapshot.time = mavlinkBootTimeUs();
+    imuSnapshot.gyroSequence = gyroGetFilteredSequence();
+    for (unsigned axis = 0; axis < 3; ++axis) {
+        imuSnapshot.acceleration[axis] = acc.accADC.v[axis] * acc.dev.acc_1G_rec * 9.80665f;
+        imuSnapshot.rate[axis] = DEGREES_TO_RADIANS(gyro.gyroADCf[axis]);
+    }
+    ++imuSnapshot.sequence;
+}
+#endif
+
 static bool mavlinkSerialWrite(uint8_t *buf, uint16_t length)
 {
     // Single cooperative writer per serial port. Reserve the complete frame;
@@ -942,6 +965,29 @@ static bool mavlinkSendGpsGlobalPosition(void)
 }
 #endif
 
+#ifdef USE_ACC
+static bool mavlinkSendHighresImu(void)
+{
+    static uint32_t sentSequence;
+    static uint32_t sentGyroSequence;
+    if (!sensors(SENSOR_ACC) || !imuSnapshot.sequence || sentSequence == imuSnapshot.sequence) {
+        return true;
+    }
+    const uint16_t updated = 0x0007 | (sentGyroSequence != imuSnapshot.gyroSequence ? 0x0038 : 0);
+    mavlink_msg_highres_imu_pack(MAVLINK_SYSTEM_ID, MAVLINK_COMPONENT_ID, &mavMsg,
+        imuSnapshot.time,
+        imuSnapshot.acceleration[X], -imuSnapshot.acceleration[Y], -imuSnapshot.acceleration[Z],
+        imuSnapshot.rate[X], -imuSnapshot.rate[Y], -imuSnapshot.rate[Z],
+        0, 0, 0, 0, 0, 0, 0, updated, 0);
+    const uint16_t length = mavlink_msg_to_send_buffer(mavBuffer, &mavMsg);
+    if (mavlinkSerialWrite(mavBuffer, length)) {
+        sentSequence = imuSnapshot.sequence;
+        sentGyroSequence = imuSnapshot.gyroSequence;
+    }
+    return true;
+}
+#endif
+
 // Fused-state streams stay first. Restored standard telemetry uses the existing
 // CLI stream rates; other removed messages remain unavailable.
 static mavlinkTelemetryOutputMessage_t mavTelemetryOutputMessages[] = {
@@ -949,6 +995,10 @@ static mavlinkTelemetryOutputMessage_t mavTelemetryOutputMessages[] = {
       .updateTime = 0, .sendMessageFunc = mavlinkSendOdometry },
     { .id = MAVLINK_MSG_ID_V2_EXTENSION, .stream = 0, .updateInterval = BF_HEALTH_INTERVAL_MS,
       .updateTime = 0, .sendMessageFunc = mavlinkSendEstimatorHealth },
+#ifdef USE_ACC
+    { .id = MAVLINK_MSG_ID_HIGHRES_IMU, .stream = MAV_DATA_STREAM_RAW_SENSORS, .updateInterval = UINT32_MAX,
+      .updateTime = 0, .sendMessageFunc = mavlinkSendHighresImu },
+#endif
 #ifdef USE_GPS
     { .id = MAVLINK_MSG_ID_GLOBAL_POSITION_INT, .stream = MAV_DATA_STREAM_POSITION, .updateInterval = UINT32_MAX,
       .updateTime = 0, .sendMessageFunc = mavlinkSendGpsGlobalPosition },
@@ -972,6 +1022,11 @@ static uint32_t defaultInterval(uint32_t id)
         return BF_ODOMETRY_INTERVAL_MS;
     case MAVLINK_MSG_ID_V2_EXTENSION:
         return BF_HEALTH_INTERVAL_MS;
+#ifdef USE_ACC
+    case MAVLINK_MSG_ID_HIGHRES_IMU:
+        rate = telemetryConfig()->mavlink_imu_rate;
+        return rate ? MAX(1000 / rate, (uint32_t)MIN_MAVLINK_IMU_UPDATE_INTERVAL_MS) : UINT32_MAX;
+#endif
 #ifdef USE_GPS
     case MAVLINK_MSG_ID_GLOBAL_POSITION_INT:
         rate = telemetryConfig()->mavlink_position_rate;
@@ -995,6 +1050,11 @@ static uint32_t defaultInterval(uint32_t id)
 
 static uint32_t minimumInterval(uint32_t id)
 {
+#ifdef USE_ACC
+    if (id == MAVLINK_MSG_ID_HIGHRES_IMU) {
+        return MIN_MAVLINK_IMU_UPDATE_INTERVAL_MS;
+    }
+#endif
     return id == MAVLINK_MSG_ID_ODOMETRY || id == MAVLINK_MSG_ID_V2_EXTENSION ?
         defaultInterval(id) : MIN_MAVLINK_TELEMETRY_UPDATE_INTERVAL_MS;
 }
@@ -1002,6 +1062,7 @@ static uint32_t minimumInterval(uint32_t id)
 static uint32_t initialPhase(uint32_t id)
 {
     switch (id) {
+    case MAVLINK_MSG_ID_HIGHRES_IMU: return 1;
     case MAVLINK_MSG_ID_V2_EXTENSION: return 5;
     case MAVLINK_MSG_ID_GLOBAL_POSITION_INT: return 2;
     case MAVLINK_MSG_ID_SYS_STATUS: return 3;

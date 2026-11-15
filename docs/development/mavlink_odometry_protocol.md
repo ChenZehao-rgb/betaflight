@@ -17,6 +17,7 @@ The CLI permits 921600 for telemetry. This work does not connect/configure a boa
 | 331 | ODOMETRY | 100 Hz | 10000 us |
 | 248 | V2_EXTENSION, message_type 0xBF01 | 50 Hz | 20000 us |
 | 248 | V2_EXTENSION, message_type 0xBF02 | 1 Hz + mapping changes | fixed, see below |
+| 105 | HIGHRES_IMU (USE_ACC builds) | `mavlink_imu_rate` (factory default 0; disabled) | 2000 us |
 | 33 | GLOBAL_POSITION_INT (USE_GPS builds) | `mavlink_pos_rate` (factory default 2 Hz; 0 disables) | 10000 us |
 | 1 | SYS_STATUS | `mavlink_ext_status_rate` (factory default 2 Hz) | 10000 us |
 | 2 | SYSTEM_TIME | accompanies each SYS_STATUS attempt | no independent periodic interval |
@@ -24,7 +25,7 @@ The CLI permits 921600 for telemetry. This work does not connect/configure a boa
 | 0 | HEARTBEAT | `mavlink_extra2_rate` (factory default 2 Hz) | 10000 us |
 | 147 | BATTERY_STATUS | `mavlink_extra3_rate` (factory default 1 Hz) | 10000 us |
 
-`MAV_CMD_SET_MESSAGE_INTERVAL` supports IDs 331, 248, 0, 1, 35, 147 and, with USE_GPS, 33. Negative disables; zero
+`MAV_CMD_SET_MESSAGE_INTERVAL` supports IDs 331, 248, 0, 1, 35, 147, with USE_ACC, 105, and with USE_GPS, 33. Negative disables; zero
 restores default; positive selects an interval clamped to the minimum. For ID 248,
 the requested interval applies to health; disabling 248 disables both private
 types. Origin cadence remains fixed at 1 Hz plus mapping/validity changes. There
@@ -46,8 +47,64 @@ standard RC, system and battery telemetry. Actual QGC/hardware compatibility rem
 to be tested. MSP control and query support are retained.
 
 Removed periodic senders: GPS_RAW_INT, GPS_GLOBAL_ORIGIN, HOME_POSITION, ATTITUDE,
-VFR_HUD and MISSION_CURRENT. Reference raw HIGHRES_IMU/SCALED_PRESSURE and
-GPS snapshot hooks/configuration were not ported. Sensor drivers are retained.
+VFR_HUD and MISSION_CURRENT. Reference SCALED_PRESSURE and GPS snapshot
+hooks/configuration were not ported. Sensor drivers are retained.
+
+## Optional HIGHRES_IMU (restored 2026-11-13)
+
+`mavlink_imu_rate` accepts 0..500 Hz; 0 disables the default stream. For example:
+
+```text
+set mavlink_imu_rate = 100
+save
+```
+
+Use `set mavlink_imu_rate = 0` followed by `save` to disable it persistently.
+The setting is appended to telemetry PG v6; existing configuration bytes are
+preserved, and older records load with the new rate defaulting to zero.
+This requires a USE_ACC/USE_TELEMETRY_MAVLINK build, an enabled telemetry link,
+and a detected accelerometer. ID 105 supports the existing runtime interval
+commands: negative disables, zero restores the saved CLI rate, and a positive
+interval enables it even if that rate is zero. The minimum interval is 2 ms;
+other messages retain their existing minimum intervals. The scheduler uses whole
+milliseconds: CLI interval is `max(1000 / rate, 2)` using integer division, so
+rates such as 100/250/500 Hz map exactly to 10/4/2 ms, while arbitrary settings
+are quantized. Sampling rate, task load and available TX space limit delivery.
+
+The implementation selectively ports the `mavlink-HZ-prompt` IMU snapshot and
+filtered-gyro sequence hooks. Successful accelerometer reads capture values after
+alignment, calibration/trims and accelerometer filtering, along with the latest
+filtered gyro values. `time_usec` is the capture time in the same extended 64-bit
+FC boot epoch as ODOMETRY/TIMESYNC, rather than the later transmission time. Gyro
+and accelerometer acquisition are not hardware synchronized. Each snapshot is
+sent at most once after a successful enqueue; the stream never repeats a held
+sample to fill its configured rate.
+
+Acceleration is converted to m/s² using `acc_1G_rec * 9.80665`; filtered gyro is
+converted from degrees/s to rad/s. Both use body FRD `(x, -y, -z)`. Acceleration
+includes gravity (specific force), rather than gravity-compensated navigation
+acceleration. `fields_updated` always marks the three acceleration fields and
+marks the three gyro fields only when their filter sequence changed since the
+last successful IMU enqueue. Magnetometer, pressure, altitude and temperature
+are zero with their update bits clear; sensor ID is 0.
+
+The IMU stream follows ODOMETRY/health in the stream table, with a 1 ms initial
+phase. It shares the existing nonblocking whole-frame write/drop policy; missed
+slots do not create catch-up bursts. A full TX buffer drops that attempt until
+the next interval. No estimator or controller calculations are changed.
+
+Validation (2026-11-13): 68 GCC unit tests passed across transport/codec, clock,
+parameter groups, gyro, attitude, Mission and MSP override suites. The 256-byte
+921600/8N1 TX model sustained 500 Hz IMU, 100 Hz ODOMETRY and 50 Hz health alongside
+25 Hz RC/status and default heartbeat/battery with no dropped frames. Legacy
+44-byte telemetry records preserved their bytes and loaded the new rate as zero;
+the new rate survived a store/load round trip. IFLIGHT_BLITZ_H7_PRO and
+MAVLink-enabled SITL builds passed. SITL measured IMU 100.538/250.452/501.383 Hz
+for 100/250/500 Hz targets using capture timestamps; runtime disable/restore,
+2 ms clamp, SI/FRD fields, unique timestamps and existing command/TIMESYNC checks
+passed. ODOMETRY/health retained the harness's 95..105/45..55 Hz ranges under
+high-rate IMU load. Local TCP SITL and the TX model do not establish physical UART
+delivery or flight behaviour; no board was flashed.
 
 ## Standard telemetry (restored 2026-11-13)
 
@@ -335,7 +392,8 @@ on wire (266 bytes if all 249 extension payload bytes were used). Default bound:
 `245*100 + 85*50 = 28750 bytes/s`, **287500 bit/s or 31.2% of 921600** at 8N1.
 Full 266-byte health would yield 41.0%. These are theoretical capacity bounds.
 These figures exclude origin metadata, standard RC/system/battery/heartbeat telemetry
-and the restored GLOBAL_POSITION_INT,
+and optional HIGHRES_IMU (up to 75 bytes/frame, 37500 bytes/s at 500 Hz),
+as well as the restored GLOBAL_POSITION_INT,
 which adds up to 40 bytes per frame (80 bytes/s at the factory 2 Hz default).
 Signing is not enabled; its 13 bytes would make ODOMETRY exceed a 256-byte TX buffer.
 
@@ -393,7 +451,7 @@ performance. ROS subscriber integration and real hardware validation remain sepa
 | `docs/development/mavlink_odometry_protocol.md` | Protocol, timing/validity boundaries, capacity, per-file review, validation and publication instructions. |
 | `mk/source.mk` | Register shared clock and ODOMETRY/health codec sources. |
 | `src/main/cli/cli.c` | Port telemetry baud acceptance through 921600. |
-| `src/main/cli/settings.c` | Expose msp_override_timeout_ms for CLI read/write. |
+| `src/main/cli/settings.c` | Expose msp_override_timeout_ms and mavlink_imu_rate for CLI read/write. |
 | `src/main/common/float_bits.h` | Add IEEE-754 finite check that survives -ffast-math/-Ofast; used only for telemetry validation/health. |
 | `src/main/drivers/serial_tcp.c` | Port single-event-thread TCP TX drain for SITL. |
 | `src/main/fc/tasks.c` | Port 1000Hz MAVLink telemetry scheduling; estimator frequency unchanged. |
@@ -403,10 +461,13 @@ performance. ROS subscriber integration and real hardware validation remain sepa
 | `src/main/flight/position_estimator.h` | Define fcStateSnapshot_t and read-only positionEstimatorGetSnapshot(). |
 | `src/main/pg/rx.c` | Port timeout default 300ms without changing existing control defaults. |
 | `src/main/pg/rx.h` | Append timeout configuration while preserving PG v4 byte layout. |
+| `src/main/sensors/acceleration.c` | Capture IMU telemetry snapshot after successful processed acceleration update. |
+| `src/main/sensors/gyro.c`, `gyro.h` | Expose filtered-gyro update sequence for IMU field freshness bits. |
 | `src/main/rx/msp.c` | Port configurable freshness check, including explicit 50ms setting and zero/invalid handling. |
 | `src/main/sensors/compass.c` | Track successful mag read time and add separate compassIsHeadingFresh(); retain original control predicate. |
 | `src/main/sensors/compass.h` | Declare read-only compassIsHeadingFresh(). |
-| `src/main/telemetry/mavlink.c` | Fused-state streams plus restored GPS/RC/system/battery/heartbeat; preserve command/Mission handling; shared v2 TX sequence, TIMESYNC epoch, whole-frame TX/drop/latency metrics and interval validation. |
+| `src/main/telemetry/mavlink.c` | Fused-state streams plus optional IMU and restored GPS/RC/system/battery/heartbeat; preserve command/Mission handling; shared v2 TX sequence, TIMESYNC epoch, whole-frame TX/drop/latency metrics and interval validation. |
+| `src/main/telemetry/telemetry.c`, `telemetry.h` | Append IMU rate setting, default off, preserving telemetry PG v6 prefix. |
 | `src/main/telemetry/mavlink.h` | Declare TX diagnostics and pending-sample send callback contract. |
 | `src/main/telemetry/mavlink_mission.c` | Remove periodic MISSION_CURRENT; retain on-demand cursor, transfer retries and reached events. |
 | `src/main/telemetry/mavlink_mission.h` | Expose mavMissionSendCurrent() for query response. |

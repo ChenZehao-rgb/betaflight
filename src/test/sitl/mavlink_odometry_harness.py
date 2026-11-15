@@ -86,6 +86,22 @@ def standard_rates(data, rc_hz, status_hz):
     assert len(data['SYSTEM_TIME']) == len(data['SYS_STATUS'])
 
 
+def imu_rate_and_fields(data, expected):
+    messages = data['HIGHRES_IMU']
+    times = [m.time_usec for m in messages]
+    observed = rate(times)
+    assert .9 * expected <= observed <= 1.1 * expected, observed
+    assert all(b > a for a, b in zip(times, times[1:])), 'Repeated IMU sample'
+    for m in messages:
+        assert m.fields_updated & 7 == 7 and m.fields_updated & ~0x3f == 0
+        assert all(math.isfinite(v) for v in (m.xacc, m.yacc, m.zacc, m.xgyro, m.ygyro, m.zgyro))
+        assert abs(m.xacc) < .05 and abs(m.yacc) < .05 and abs(m.zacc + 9.80665) < .05
+        assert max(abs(v) for v in (m.xgyro, m.ygyro, m.zgyro)) < .01
+        assert (m.xmag, m.ymag, m.zmag, m.abs_pressure, m.diff_pressure, m.pressure_alt, m.temperature) == (0,) * 7
+    assert abs(times[0] - data['ODOMETRY'][0].time_usec) < 100000
+    print(f'HIGHRES_IMU={observed:.3f}Hz; unique acquisition timestamps, SI units and FRD fields validated', flush=True)
+
+
 def main():
     with tempfile.TemporaryDirectory(prefix='bf-odometry-') as directory:
         sitl = Sitl(sys.argv[1], directory)
@@ -97,6 +113,7 @@ def main():
             sitl.provision(['feature TELEMETRY', 'feature GPS',
                 'serial 1 512 115200 115200 921600 115200',
                 'set mavlink_pos_rate = 10',
+                'set mavlink_imu_rate = 100',
                 'set mavlink_ext_status_rate = 2', 'set mavlink_rc_chan_rate = 1',
                 'set mavlink_extra2_rate = 2', 'set mavlink_extra3_rate = 1',
                 'set msp_override_timeout_ms = 50'])
@@ -108,8 +125,9 @@ def main():
             data = collect(link, 5)
             assert set(data) == {'ODOMETRY', 'V2_EXTENSION', 'GLOBAL_POSITION_INT',
                                  'RC_CHANNELS_RAW', 'SYS_STATUS', 'SYSTEM_TIME',
-                                 'HEARTBEAT', 'BATTERY_STATUS'}, set(data)
+                                 'HEARTBEAT', 'BATTERY_STATUS', 'HIGHRES_IMU'}, set(data)
             standard_rates(data, 1, 2)
+            imu_rate_and_fields(data, 100)
             payload = sitl.msp.request(105)
             rc = struct.unpack('<' + 'H' * (len(payload) // 2), payload)
             assert len(rc) >= 8 and rc[4] == 1000 and rc[7] == 1950, rc
@@ -157,12 +175,13 @@ def main():
             assert len(paired) > .8*len(h)
             assert all(bytime[m['time']].reset_counter == m['reset']%256 for m in paired)
             print(f'Validated {len(odo)} ODOMETRY, {len(h)} health, {len(paired)} paired state epochs', flush=True)
-            for old_id in [2,24,30,65,74,105,137]:
+            for old_id in [2,24,30,65,74,137]:
                 ack, _ = command(link, 511, old_id, 10000)
                 assert ack.result == mavutil.mavlink.MAV_RESULT_DENIED, old_id
             for msg_id, name, minimum in [(331,'ODOMETRY',10),(248,'V2_EXTENSION',10),(33,'GLOBAL_POSITION_INT',3),
                                           (0,'HEARTBEAT',1),(1,'SYS_STATUS',1),
-                                          (35,'RC_CHANNELS_RAW',1),(147,'BATTERY_STATUS',1)]:
+                                          (35,'RC_CHANNELS_RAW',1),(147,'BATTERY_STATUS',1),
+                                          (105,'HIGHRES_IMU',10)]:
                 ack, _ = command(link,511,msg_id,-1)
                 assert ack.result == 0
                 assert not collect(link,.4)[name]
@@ -178,6 +197,17 @@ def main():
             h25 = [health(m) for m in data25['V2_EXTENSION'] if m.message_type == 0xBF01]
             assert 95 <= rate([m.time_usec for m in odo25]) <= 105
             assert 45 <= rate([m['time'] for m in h25]) <= 55
+            for interval, expected in [(4000, 250), (1000, 500)]:
+                ack, _ = command(link, 511, 105, interval)
+                assert ack.result == 0
+                imu_data = collect(link, 3)
+                imu_rate_and_fields(imu_data, expected)
+                assert 95 <= rate([m.time_usec for m in imu_data['ODOMETRY']]) <= 105
+                imu_health = [health(m) for m in imu_data['V2_EXTENSION'] if m.message_type == 0xBF01]
+                assert 45 <= rate([m['time'] for m in imu_health]) <= 55
+            ack, _ = command(link, 511, 105, 0)
+            assert ack.result == 0
+            imu_rate_and_fields(collect(link, 2), 100) # Restore persisted CLI rate.
             ack, responses = command(link,512,148) # AUTOPILOT_VERSION
             assert ack.result == 0 and responses['AUTOPILOT_VERSION']
             ack, responses = command(link,512,0) # On-demand HEARTBEAT
@@ -204,7 +234,7 @@ def main():
                          (states[-1].host_receive_time - states[0].host_receive_time))
                 assert abs(ratio - 1.) < .02, (clock_rate, ratio)
                 print(f'physics rate={clock_rate}: telemetry/host clock ratio={ratio:.6f}', flush=True)
-            print('PASS: MAVLink2 CRC decode, standard telemetry defaults/25Hz, RC/MSP parity, GPS fields/time/rate, state timestamps, health pairing, removed-stream denial, disable/restore, capabilities and TIMESYNC', flush=True)
+            print('PASS: MAVLink2 CRC decode, IMU config/100/250/500Hz/fields/timestamps, standard telemetry defaults/25Hz, RC/MSP parity, GPS fields/time/rate, state timestamps, health pairing, removed-stream denial, disable/restore, capabilities and TIMESYNC', flush=True)
         except Exception:
             log_path = os.path.join(directory, 'sitl.log')
             if os.path.exists(log_path):

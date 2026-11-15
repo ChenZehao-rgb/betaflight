@@ -24,6 +24,11 @@
 #include "common/time.h"
 
 #define MIN_MAVLINK_TELEMETRY_UPDATE_INTERVAL_MS 10
+#define MIN_MAVLINK_IMU_UPDATE_INTERVAL_MS 2
+
+#ifdef USE_ACC
+void mavlinkCaptureImu(void);
+#endif
 
 void initMAVLinkTelemetry(void);
 void handleMAVLinkTelemetry(void);

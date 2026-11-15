@@ -30,12 +30,15 @@ extern "C" {
 #include "pg/pg.h"
 #include "pg/pg_ids.h"
 #include "pg/rx.h"
+#include "telemetry/telemetry.h"
 
 //PG_DECLARE(motorConfig_t, motorConfig);
 
 PG_REGISTER_WITH_RESET_TEMPLATE(motorConfig_t, motorConfig, PG_MOTOR_CONFIG, 1);
 PG_REGISTER_WITH_RESET_TEMPLATE(rxConfig_t, rxConfig, PG_RX_CONFIG, 4);
 PG_RESET_TEMPLATE(rxConfig_t, rxConfig, .msp_override_timeout_ms = 300);
+PG_REGISTER_WITH_RESET_TEMPLATE(telemetryConfig_t, telemetryConfig, PG_TELEMETRY_CONFIG, 6);
+PG_RESET_TEMPLATE(telemetryConfig_t, telemetryConfig, .mavlink_imu_rate = 0);
 
 PG_RESET_TEMPLATE(motorConfig_t, motorConfig,
     .dev = {
@@ -119,4 +122,21 @@ TEST(ParameterGroupsfTest, ReceiverVersionFourExtensionPreservesLegacyBytes) {
 	EXPECT_TRUE(pgLoad(registry, &stored, sizeof(stored), 4));
 	EXPECT_EQ(50u, rxConfig()->msp_override_timeout_ms);
 	EXPECT_EQ(0, memcmp(rxConfig(), legacy, sizeof(legacy)));
+}
+
+TEST(ParameterGroupsfTest, TelemetryVersionSixExtensionPreservesLegacyBytes) {
+	static_assert(offsetof(telemetryConfig_t, mavlink_imu_rate) == 44, "preserve telemetry v6 prefix including padding");
+	const pgRegistry_t* registry = pgFind(PG_TELEMETRY_CONFIG);
+	uint8_t legacy[44];
+	memset(legacy, 0xa5, sizeof(legacy));
+	EXPECT_TRUE(pgLoad(registry, legacy, sizeof(legacy), 6));
+	EXPECT_EQ(0, memcmp(telemetryConfig(), legacy, sizeof(legacy)));
+	EXPECT_EQ(0u, telemetryConfig()->mavlink_imu_rate);
+	telemetryConfigMutable()->mavlink_imu_rate = 500;
+	telemetryConfig_t stored;
+	pgStore(registry, &stored, sizeof(stored));
+	pgReset(registry);
+	EXPECT_TRUE(pgLoad(registry, &stored, sizeof(stored), 6));
+	EXPECT_EQ(500u, telemetryConfig()->mavlink_imu_rate);
+	EXPECT_EQ(0, memcmp(telemetryConfig(), legacy, sizeof(legacy)));
 }
