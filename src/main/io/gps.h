@@ -421,6 +421,8 @@ void GPS_distance2d(const gpsLocation_t *from, const gpsLocation_t *to, vector2_
 void gpsSetFixState(bool state);
 
 bool gpsHasNewData(uint16_t *stamp);
+// Independent of position updates. Returns each valid, fresh vertical velocity once per client.
+bool gpsHasNewVerticalVelocity(uint16_t *stamp);
 float getGpsDataIntervalSeconds(void);  // range 0.05 - 2.5s
 float getGpsDataFrequencyHz(void);      // range 20Hz - 0.4Hz
 float getGpsCosLat(void);

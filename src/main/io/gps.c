@@ -19,6 +19,7 @@
  */
 
 #include <stddef.h>
+#include <limits.h>
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
@@ -104,6 +105,18 @@ static serialPort_t *gpsPort;
 static float gpsDataIntervalSeconds = 0.1f;
 static float gpsDataFrequencyHz = 10.0f;
 static uint16_t currentGpsStamp = 0; // logical timer for received position update
+static uint16_t currentGpsVelocityStamp;
+static uint32_t lastGpsVelocityMs;
+static bool gpsVerticalVelocityValid;
+
+static void gpsMarkVerticalVelocity(bool valid)
+{
+    gpsVerticalVelocityValid = valid;
+    if (valid) {
+        ++currentGpsVelocityStamp;
+        lastGpsVelocityMs = millis();
+    }
+}
 
 typedef struct gpsInitData_s {
     uint8_t baudrateIndex; // see baudRate_e
@@ -389,6 +402,7 @@ static bool gpsNewFrameUBLOX(uint8_t data);
 static void gpsSetState(gpsState_e state)
 {
     gpsData.lastNavMessage = gpsData.now;
+    gpsVerticalVelocityValid = false;
     sensorsClear(SENSOR_GPS);
     gpsData.state = state;
     gpsData.state_position = 0;
@@ -1775,11 +1789,62 @@ static uint32_t grab_fields(char *src, uint8_t mult)
     return isneg ? -tmp : tmp;    // handle negative altitudes
 }
 
+// Parse a signed decimal without float rounding or changing the source field.
+// Short fractions are padded with zeroes; excess fractional digits are truncated.
+static bool gpsParseDecimal(const char *str, unsigned decimals, int32_t *result)
+{
+    const bool negative = *str == '-';
+    if (*str == '-' || *str == '+') {
+        ++str;
+    }
+    uint64_t value = 0;
+    unsigned fractionDigits = 0;
+    bool fraction = false;
+    bool digits = false;
+    const uint64_t limit = (uint64_t)INT32_MAX + negative;
+    for (; *str; ++str) {
+        if (*str == '.' && !fraction) {
+            fraction = true;
+        } else if (*str >= '0' && *str <= '9') {
+            digits = true;
+            if (!fraction || fractionDigits < decimals) {
+                value = value * 10 + (*str - '0');
+                if (value > limit) {
+                    return false;
+                }
+                if (fraction) {
+                    ++fractionDigits;
+                }
+            }
+        } else {
+            return false;
+        }
+    }
+    while (fractionDigits++ < decimals) {
+        value *= 10;
+        if (value > limit) {
+            return false;
+        }
+    }
+    if (!digits) {
+        return false;
+    }
+    *result = negative ? (int32_t)-(int64_t)value : (int32_t)value;
+    return true;
+}
+
+static uint16_t gpsParseDop(const char *str)
+{
+    int32_t value;
+    return gpsParseDecimal(str, 2, &value) && value >= 0 && value <= UINT16_MAX ? value : 0;
+}
+
 typedef struct gpsDataNmea_s {
     int32_t latitude;
     int32_t longitude;
     uint8_t numSat;
     int32_t altitudeCm;
+    bool altitudeValid;
     uint16_t speed;
     uint16_t pdop;
     uint16_t hdop;
@@ -1819,8 +1884,11 @@ static void parseFieldNmea(gpsDataNmea_t *data, char *str, uint8_t gpsFrame, uin
         case 7:
             data->numSat = grab_fields(str, 0);
             break;
+        case 8:
+            data->hdop = gpsParseDop(str);
+            break;
         case 9:
-            data->altitudeCm = grab_fields(str, 1) * 10;     // altitude in centimeters. Note: NMEA delivers altitude with 1 or 3 decimals. It's safer to cut at 0.1m and multiply by 10
+            data->altitudeValid = gpsParseDecimal(str, 2, &data->altitudeCm);
             break;
         }
         break;
@@ -1893,13 +1961,13 @@ static void parseFieldNmea(gpsDataNmea_t *data, char *str, uint8_t gpsFrame, uin
     case FRAME_GSA:
         switch (idx) {
         case 15:
-            data->pdop = grab_fields(str, 2);  // pDOP * 100
+            data->pdop = gpsParseDop(str);  // pDOP * 100
             break;
         case 16:
-            data->hdop = grab_fields(str, 2);  // hDOP * 100
+            data->hdop = gpsParseDop(str);  // hDOP * 100
             break;
         case 17:
-            data->vdop = grab_fields(str, 2);  // vDOP * 100
+            data->vdop = gpsParseDop(str);  // vDOP * 100
             break;
         }
     break;
@@ -1913,6 +1981,9 @@ static bool writeGpsSolutionNmea(gpsSolutionData_t *sol, const gpsDataNmea_t *da
     switch (gpsFrame) {
 
     case FRAME_GGA:
+        if (!data->altitudeValid) {
+            return false;
+        }
 #ifdef USE_DASHBOARD
         *dashboardGpsPacketLogCurrentChar = DASHBOARD_LOG_NMEA_GGA;
 #endif
@@ -1921,6 +1992,7 @@ static bool writeGpsSolutionNmea(gpsSolutionData_t *sol, const gpsDataNmea_t *da
             sol->llh.lon = data->longitude;
             sol->numSat = data->numSat;
             sol->llh.altCm = data->altitudeCm;
+            sol->dop.hdop = data->hdop;
         }
         navDeltaTimeMs = (msInTenSeconds + data->time - gpsData.lastNavSolTs) % msInTenSeconds;
         gpsData.lastNavSolTs = data->time;
@@ -1986,130 +2058,135 @@ static bool writeGpsSolutionNmea(gpsSolutionData_t *sol, const gpsDataNmea_t *da
 #define AGRIC_IDX_SPEED_TYPE 54 // 0 = velocity solution valid, 1 = invalid
 
 static bool agricFrameActive = false;
-static bool agricInPayload = false;
-static bool agricInChecksum = false;
-static bool agricIsAgrica = false;
-static uint8_t agricFieldIndex = 0;
-static uint8_t agricOffset = 0;
+static bool agricInPayload;
+static bool agricInChecksum;
+static bool agricIsAgrica;
+static bool agricFrameValid;
+static uint8_t agricFieldIndex;
+static uint8_t agricOffset;
 static char agricField[AGRIC_FIELD_MAX_LEN];
+static gpsVelned_t agricVelocity;
+static uint8_t agricVelocityFields;
+static bool agricSpeedValid;
+static uint32_t agricCrc, agricReceivedCrc;
+static uint8_t agricCrcDigits;
 
-// Convert an AGRICA velocity field (m/s, up to 4 decimals) to cm/s
-static int16_t agricVelocityToCms(const char *str)
+static int gpsHexDigit(char c)
 {
-    bool negative = false;
-    int32_t metres = 0;
-    int32_t fraction = 0;
-    uint8_t fractionDigits = 0;
-
-    if (*str == '-' || *str == '+') {
-        negative = (*str == '-');
-        str++;
+    if (c >= '0' && c <= '9') {
+        return c - '0';
     }
-
-    while (*str >= '0' && *str <= '9') {
-        metres = MIN(metres * 10 + (*str - '0'), 1000); // clamp, protects against corrupted input
-        str++;
+    if (c >= 'a' && c <= 'f') {
+        return c - 'a' + 10;
     }
-
-    if (*str == '.') {
-        str++;
-        while (*str >= '0' && *str <= '9' && fractionDigits < 4) {
-            fraction = fraction * 10 + (*str - '0');
-            fractionDigits++;
-            str++;
-        }
+    if (c >= 'A' && c <= 'F') {
+        return c - 'A' + 10;
     }
-
-    while (fractionDigits < 4) {
-        fraction *= 10;
-        fractionDigits++;
-    }
-
-    // value was parsed as 1e-4 m/s, convert to cm/s with rounding
-    int32_t value = metres * 100 + (fraction + 50) / 100;
-    value = MIN(value, 32767);
-
-    return (int16_t)(negative ? -value : value);
+    return -1;
 }
 
-static void agricParseField(const char *field, uint8_t index)
+static void agricParseField(void)
 {
-    switch (index) {
-    case AGRIC_IDX_VEL_NORTH:
-        gpsSol.velned.velN = agricVelocityToCms(field);
-        break;
-    case AGRIC_IDX_VEL_EAST:
-        gpsSol.velned.velE = agricVelocityToCms(field);
-        break;
-    case AGRIC_IDX_VEL_UP:
-        // AGRICA reports Up positive, gpsSol is NED (Down positive)
-        gpsSol.velned.velD = -agricVelocityToCms(field);
-        break;
+    int axis = -1;
+    switch (agricFieldIndex) {
+    case AGRIC_IDX_VEL_NORTH: axis = 0; break;
+    case AGRIC_IDX_VEL_EAST: axis = 1; break;
+    case AGRIC_IDX_VEL_UP: axis = 2; break;
     case AGRIC_IDX_SPEED_TYPE:
-        if (field[0] == '1') {
-            gpsSol.velned.velN = 0;
-            gpsSol.velned.velE = 0;
-            gpsSol.velned.velD = 0;
-        }
+        agricSpeedValid = strcmp(agricField, "0") == 0;
+        agricVelocityFields |= 8;
         break;
+    }
+    if (axis >= 0) {
+        int32_t value;
+        if (!gpsParseDecimal(agricField, 4, &value)) {
+            agricFrameValid = false;
+            return;
+        }
+        // AGRICA m/s -> cm/s, retaining the existing nearest-centimetre rounding.
+        const int64_t rounded = value < 0 ? -(-(int64_t)value + 50) / 100 : ((int64_t)value + 50) / 100;
+        const int64_t ned = axis == 2 ? -rounded : rounded;
+        if (ned < INT16_MIN || ned > INT16_MAX) {
+            agricFrameValid = false;
+            return;
+        }
+        if (axis == 0) agricVelocity.velN = ned;
+        if (axis == 1) agricVelocity.velE = ned;
+        if (axis == 2) agricVelocity.velD = ned;
+        agricVelocityFields |= 1 << axis;
     }
 }
 
 static bool gpsNewFrameAgri(char c)
 {
-    switch (c) {
-    case '#':
+    if (c == '#') {
         agricFrameActive = true;
-        agricInPayload = false;
-        agricInChecksum = false;
-        agricIsAgrica = false;
-        agricFieldIndex = 0;
-        agricOffset = 0;
-        break;
-
-    case ',':
-    case ';':
-    case '*':
+        agricInPayload = agricInChecksum = agricIsAgrica = false;
+        agricFrameValid = true;
+        agricFieldIndex = agricOffset = agricVelocityFields = agricCrcDigits = 0;
+        agricCrc = agricReceivedCrc = 0;
+        agricSpeedValid = false;
+        return false;
+    }
+    if (c == '\r' || c == '\n') {
+        if (agricIsAgrica && agricInChecksum && agricCrcDigits == 8 && agricCrc == agricReceivedCrc) {
+            const bool valid = agricFrameValid && agricVelocityFields == 15 && agricSpeedValid;
+            if (valid) {
+                gpsSol.velned = agricVelocity;
+            }
+            // An invalid solution is not a measured zero velocity.
+            gpsMarkVerticalVelocity(valid);
+        }
+        agricFrameActive = false;
+        return false;
+    }
+    if (agricInChecksum) {
+        const int digit = gpsHexDigit(c);
+        if (digit < 0 || agricCrcDigits >= 8) {
+            agricFrameValid = false;
+        } else {
+            agricReceivedCrc = (agricReceivedCrc << 4) | digit;
+            ++agricCrcDigits;
+        }
+        return false;
+    }
+    if (c != '*') {
+        // Unicore CRC32: initial zero, reflected polynomial, excluding '#' and '*'.
+        agricCrc ^= (uint8_t)c;
+        for (unsigned bit = 0; bit < 8; ++bit) {
+            agricCrc = (agricCrc >> 1) ^ ((agricCrc & 1) ? 0xedb88320u : 0);
+        }
+    }
+    if (c == ',' || c == ';' || c == '*') {
         agricField[agricOffset] = 0;
-
         if (!agricInPayload) {
-            // Header: the first field is the message name, ';' terminates the header
             if (agricFieldIndex == 0) {
-                agricIsAgrica = (strcmp(agricField, "AGRICA") == 0);
+                agricIsAgrica = strcmp(agricField, "AGRICA") == 0;
             }
             if (c == ';') {
                 agricInPayload = true;
                 agricFieldIndex = 0;
+            } else if (c == ',') {
+                if (++agricFieldIndex == 0) agricFrameValid = false;
             } else {
-                agricFieldIndex++;
+                agricFrameValid = false;
             }
-        } else if (!agricInChecksum) {
-            if (agricIsAgrica) {
-                agricParseField(agricField, agricFieldIndex);
-            }
+        } else {
+            if (c == ';') agricFrameValid = false;
+            agricParseField();
             if (c == '*') {
-                agricInChecksum = true; // 32 bit CRC follows, ignored
-            } else {
-                agricFieldIndex++;
+                agricInChecksum = true;
+            } else if (++agricFieldIndex == 0) {
+                agricFrameValid = false;
             }
         }
         agricOffset = 0;
-        break;
-
-    case '\r':
-    case '\n':
-        agricFrameActive = false;
-        agricOffset = 0;
-        break;
-
-    default:
-        if (!agricInChecksum && agricOffset < (AGRIC_FIELD_MAX_LEN - 1)) {
-            agricField[agricOffset++] = c;
-        }
-        break;
+    } else if ((unsigned char)c < 32 || agricOffset >= sizeof(agricField) - 1) {
+        agricFrameValid = false;
+    } else {
+        agricField[agricOffset++] = c;
     }
-
-    return false;
+    return false; // GGA retains the existing position-update cadence.
 }
 
 static bool gpsNewFrameNMEA(char c)
@@ -2135,6 +2212,9 @@ static bool gpsNewFrameNMEA(char c)
     switch (c) {
 
     case '$':
+        gps_msg.altitudeValid = false;
+        gps_msg.hdop = 0;
+        checksum_param = 0;
         param = 0;
         offset = 0;
         parity = 0;
@@ -2693,6 +2773,7 @@ static bool UBLOX_parse_gps(void)
         gpsSol.velned.velN = (int16_t)(ubxRcvMsgPayload.ubxNavPvt.velN / 10); // cm/s
         gpsSol.velned.velE = (int16_t)(ubxRcvMsgPayload.ubxNavPvt.velE / 10); // cm/s
         gpsSol.velned.velD = (int16_t)(ubxRcvMsgPayload.ubxNavPvt.velD / 10); // cm/s
+        gpsMarkVerticalVelocity(ubxHaveNewValidFix);
         ubxHaveNewSpeed = true;
         // Store GPS date/time for telemetry, applying nano correction per u-blox spec.
         gpsDateTimeFromNavPvt(&gpsSol.dateTime, &ubxRcvMsgPayload.ubxNavPvt);
@@ -2799,6 +2880,7 @@ static bool UBLOX_parse_gps(void)
         gpsSol.velned.velN = (int16_t)ubxRcvMsgPayload.ubxNavVelned.ned_north; // cm/s
         gpsSol.velned.velE = (int16_t)ubxRcvMsgPayload.ubxNavVelned.ned_east; // cm/s
         gpsSol.velned.velD = (int16_t)ubxRcvMsgPayload.ubxNavVelned.ned_down; // cm/s
+        gpsMarkVerticalVelocity(true);
         ubxHaveNewSpeed = true;
 #ifdef USE_RTC_TIME
         setRtcDateTimeFromGps();
@@ -3205,12 +3287,21 @@ bool gpsHasNewData(uint16_t* stamp) {
     }
 }
 
+bool gpsHasNewVerticalVelocity(uint16_t *stamp)
+{
+    const bool updated = *stamp != currentGpsVelocityStamp;
+    *stamp = currentGpsVelocityStamp;
+    return updated && gpsVerticalVelocityValid && STATE(GPS_FIX) &&
+        cmp32(millis(), lastGpsVelocityMs) < GPS_TIMEOUT_MS;
+}
+
 void gpsSetFixState(bool state)
 {
     if (state) {
         ENABLE_STATE(GPS_FIX);
         ENABLE_STATE(GPS_FIX_EVER);
     } else {
+        gpsVerticalVelocityValid = false;
         DISABLE_STATE(GPS_FIX);
     }
 }

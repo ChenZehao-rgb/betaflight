@@ -50,7 +50,7 @@ TEST(GpsConversionTest, GPSCoordToDegrees_NMEA_Values)
         {"00000.0000", 0},
         {"0.0001", 16}, // smallest value
         {"25599.9999", 2566666650UL}, // largest value
-        {"25599.99999", 2566666650UL}, // too many fractional digits
+        {"25599.99999", 2566666665UL},  // retain the fifth fractional digit
         {"25699.9999", 16666650UL}, // overflowed without detection
         {"5128.3727", 514728783UL},
         {"5321.6802", 533613366UL},
@@ -71,4 +71,14 @@ TEST(GpsConversionTest, GPSCoordToDegrees_NMEA_Values)
         uint32_t result = GPS_coord_to_degrees(expectation->coord);
         EXPECT_EQ(result, expectation->degrees);
     }
+}
+
+TEST(GpsConversionTest, PreservesSixMinuteDecimalsAndPadsShortFractions) {
+	EXPECT_EQ(417609999UL, GPS_coord_to_degrees("4145.659999"));
+	EXPECT_EQ(1234421916UL, GPS_coord_to_degrees("12326.531500"));
+	EXPECT_EQ(1234421918UL, GPS_coord_to_degrees("12326.531510"));
+	EXPECT_EQ(417500000UL, GPS_coord_to_degrees("4145"));
+	EXPECT_EQ(417583333UL, GPS_coord_to_degrees("4145.5"));
+	EXPECT_EQ(GPS_coord_to_degrees("4145.500000"), GPS_coord_to_degrees("4145.5"));
+	EXPECT_EQ(GPS_coord_to_degrees("4145.659999"), GPS_coord_to_degrees("4145.6599999"));
 }

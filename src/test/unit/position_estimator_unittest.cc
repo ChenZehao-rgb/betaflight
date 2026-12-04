@@ -37,6 +37,7 @@ void getLinearAccelENU(float *accelEast, float *accelNorth, float *accelUp);
 #include "sensors/sensors.h"
 
 PG_REGISTER(positionConfig_t, positionConfig, PG_POSITION, 0);
+PG_REGISTER(gpsConfig_t, gpsConfig, PG_GPS_CONFIG, 4);
 }
 
 #include "gtest/gtest.h"
@@ -62,6 +63,8 @@ static float rfAltCm = 0.0f;
 static float baroAltCm = 0.0f;
 static timeUs_t fakeMicros = 0;
 static bool newGpsData = true;
+static uint16_t velocitySequence = 0;
+static bool verticalVelocityValid = false;
 static float longitudeScale = 1.0f;
 float getGpsCosLat(void) { return longitudeScale; }
 
@@ -77,6 +80,12 @@ bool gpsHasNewData(uint16_t *gpsStamp)
     if (!newGpsData) return false;
     (*gpsStamp)++;
     return true;
+}
+
+bool gpsHasNewVerticalVelocity(uint16_t *stamp) {
+	const bool updated = *stamp != velocitySequence;
+	*stamp = velocitySequence;
+	return updated && verticalVelocityValid;
 }
 
 void GPS_distance2d(const gpsLocation_t *from, const gpsLocation_t *to, vector2_t *dest)
@@ -123,6 +132,9 @@ protected:
         armingFlags = ARMED;
         fakeMicros = 0;
         newGpsData = true;
+        gpsConfigMutable()->provider = GPS_UBLOX;
+	velocitySequence = 0;
+	verticalVelocityValid = false;
 
         positionConfigMutable()->altitude_source = ALTITUDE_SOURCE_RANGEFINDER_PREFER;
         positionConfigMutable()->altitude_prefer_baro = 100;
@@ -405,4 +417,92 @@ TEST_F(PositionEstimatorTest, BarometerOnlyHasNoMslBaseline)
     EXPECT_TRUE(positionEstimatorGetSnapshot()->gpsZOriginValid);
     EXPECT_FLOAT_EQ(0, positionEstimatorGetSnapshot()->gpsAltitudeOffsetCm);
     EXPECT_EQ(reset, positionEstimatorGetSnapshot()->resetCounter); // First Z acquisition is not a reset.
+}
+
+TEST_F(PositionEstimatorTest, ValidSubunitDopUsesPreferredAxisAndZeroFallsBack) {
+	enabledSensors = SENSOR_GPS;
+	positionConfigMutable()->altitude_source = ALTITUDE_SOURCE_GPS_ONLY;
+	gpsSol.dop.pdop = 200;
+	gpsSol.dop.hdop = 60;
+	stepEstimator();
+	const float preferred = positionEstimatorGetSnapshot()->velocityVariance[ENU_E];
+	EXPECT_LT(preferred, .004f);
+
+	positionEstimatorInit();
+	gpsSol.dop.hdop = 0;
+	stepEstimator();
+	const float fallback = positionEstimatorGetSnapshot()->velocityVariance[ENU_E];
+	EXPECT_GT(fallback, preferred * 5);
+	EXPECT_LT(fallback, .04f);
+
+	positionEstimatorInit();
+	gpsSol.dop.pdop = 0;
+	stepEstimator();
+	EXPECT_GT(positionEstimatorGetSnapshot()->velocityVariance[ENU_E], fallback * 5);
+}
+
+TEST_F(PositionEstimatorTest, VerticalGpsVelocityUsesUpSignAndEachSampleOnce) {
+	enabledSensors = SENSOR_GPS;
+	positionConfigMutable()->altitude_source = ALTITUDE_SOURCE_GPS_ONLY;
+	gpsSol.dop.vdop = 60;
+	stepEstimator();
+	verticalVelocityValid = true;
+	++velocitySequence;
+	gpsSol.velned.velD = -100;
+	stepEstimator();
+	EXPECT_GT(positionEstimatorGetEstimate()->velocity.v[ENU_U], 90);
+
+	// A changed cached value without a new sequence is not a new observation.
+	gpsSol.velned.velD = 100;
+	stepEstimator();
+	EXPECT_GT(positionEstimatorGetEstimate()->velocity.v[ENU_U], 50);
+	++velocitySequence;
+	for (unsigned i = 0; i < 20; ++i) {
+		++velocitySequence;
+		stepEstimator();
+	}
+	EXPECT_LT(positionEstimatorGetEstimate()->velocity.v[ENU_U], -80);
+}
+
+TEST_F(PositionEstimatorTest, InvalidVerticalVelocityAndBarometerOnlyDoNotFuseGpsSpeed) {
+	enabledSensors = SENSOR_GPS;
+	positionConfigMutable()->altitude_source = ALTITUDE_SOURCE_GPS_ONLY;
+	gpsSol.velned.velD = -100;
+	++velocitySequence;
+	stepEstimator();
+	EXPECT_NEAR(0, positionEstimatorGetEstimate()->velocity.v[ENU_U], .01);
+	verticalVelocityValid = true;
+	positionConfigMutable()->altitude_source = ALTITUDE_SOURCE_BARO_ONLY;
+	++velocitySequence;
+	stepEstimator();
+	EXPECT_NEAR(0, positionEstimatorGetEstimate()->velocity.v[ENU_U], .01);
+}
+
+TEST_F(PositionEstimatorTest, FreshZeroVerticalVelocityConstrainsAccelerationResidual) {
+	enabledSensors = SENSOR_GPS;
+	positionConfigMutable()->altitude_source = ALTITUDE_SOURCE_GPS_ONLY;
+	gpsSol.dop.vdop = 60;
+	acc.accADC.z = 1.0f - .017f / 9.80665f;
+	verticalVelocityValid = true;
+	for (unsigned i = 0; i < 3000; ++i) {
+		newGpsData = (i % 10 == 0);
+		if (newGpsData) ++velocitySequence;
+		stepEstimator();
+	}
+	EXPECT_LT(fabsf(positionEstimatorGetEstimate()->velocity.v[ENU_U]), 2.0f);  // cm/s
+}
+
+TEST_F(PositionEstimatorTest, NmeaPositionUpdatesDoNotReplayInvalidOrOldHorizontalSpeed) {
+	enabledSensors = SENSOR_GPS;
+	gpsConfigMutable()->provider = GPS_NMEA;
+	gpsSol.velned.velN = 100;
+	stepEstimator();
+	EXPECT_NEAR(0, positionEstimatorGetEstimate()->velocity.v[ENU_N], .01);
+	verticalVelocityValid = true;
+	++velocitySequence;
+	stepEstimator();
+	EXPECT_GT(positionEstimatorGetEstimate()->velocity.v[ENU_N], 90);
+	gpsSol.velned.velN = -100;
+	stepEstimator();
+	EXPECT_GT(positionEstimatorGetEstimate()->velocity.v[ENU_N], 50);
 }

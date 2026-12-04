@@ -34,7 +34,7 @@ uint32_t GPS_coord_to_degrees(const char* coordinateString)
 {
     const char *fieldSeparator, *remainingString;
     uint8_t degrees = 0, minutes = 0;
-    uint16_t fractionalMinutes = 0;
+    uint32_t fractionalMinutes = 0;
     uint8_t digitIndex;
 
     // scan for decimal point or end of field
@@ -57,16 +57,15 @@ uint32_t GPS_coord_to_degrees(const char* coordinateString)
         minutes += DIGIT_TO_VAL(*remainingString++);
     }
     // convert fractional minutes
-    // expect up to four digits, result is in
-    // ten-thousandths of a minute
+    // Preserve six decimal places of minutes before converting to degrees * 1e7.
     if (*fieldSeparator == '.') {
         remainingString = fieldSeparator + 1;
-        for (digitIndex = 0; digitIndex < 4; digitIndex++) {
+        for (digitIndex = 0; digitIndex < 6; digitIndex++) {
             fractionalMinutes *= 10;
             if (isdigit((unsigned char)*remainingString))
                 fractionalMinutes += *remainingString++ - '0';
         }
     }
-    return degrees * 10000000UL + (minutes * 1000000UL + fractionalMinutes * 100UL) / 6;
+    return degrees * 10000000UL + (minutes * 1000000UL + fractionalMinutes) / 6;
 }
 #endif

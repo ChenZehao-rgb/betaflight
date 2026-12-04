@@ -229,6 +229,14 @@ flight_mixer_unittest :=  \
 		$(USER_DIR)/common/maths.c
 
 
+gps_nmea_unittest_SRC := \
+		$(USER_DIR)/io/gps.c \
+		$(USER_DIR)/common/gps_conversion.c \
+		$(USER_DIR)/pg/gps.c
+gps_nmea_unittest_DEFINES := USE_GPS_NMEA= USE_GPS_UBLOX=
+gps_nmea_unittest_CFLAGS := -ffunction-sections -fdata-sections
+gps_nmea_unittest_LDFLAGS := -Wl,--gc-sections
+
 gps_conversion_unittest_SRC := \
 		$(USER_DIR)/common/gps_conversion.c
 
@@ -852,8 +860,8 @@ LDFLAGS  += -Wl,-T,$(TEST_DIR)/pg.ld -Wl,-Map,$(OBJECT_DIR)/$@.map
 endif
 
 # Gather up all of the tests.
-TEST_SRCS = $(sort $(wildcard $(TEST_DIR)/*.cc))
-TEST_BASENAMES = $(TEST_SRCS:$(TEST_DIR)/%.cc=%)
+TEST_SRCS = $(sort $(wildcard $(TEST_DIR)/*.cc $(TEST_DIR)/*.cpp))
+TEST_BASENAMES = $(basename $(notdir $(TEST_SRCS)))
 TESTS_TARGET_SPECIFIC = $(foreach test,$(TEST_BASENAMES),$(if $($(test)_EXPAND),$(test)))
 
 TESTS = $(foreach test,$(TEST_BASENAMES),$(if $($(test)_EXPAND),,$(test)))
@@ -1021,7 +1029,7 @@ $(OBJECT_DIR)/$1/%.c.o: $(TARGET_DIR)/$(TARGET)/%.c
                 -c $$< -o $$@
 endif
 
-$(OBJECT_DIR)/$1/$(basename $1).o: $(TEST_DIR)/$(basename $1).cc
+$(OBJECT_DIR)/$1/$(basename $1).o: $(firstword $(wildcard $(TEST_DIR)/$(basename $1).cc $(TEST_DIR)/$(basename $1).cpp))
 	@echo "compiling $$<" "$(STDOUT)"
 	$(V1) mkdir -p $$(dir $$@)
 	$(V1) $(CXX) $(CXX_FLAGS) $$(call test_cflags,$$($1_INCLUDE_DIRS)) \

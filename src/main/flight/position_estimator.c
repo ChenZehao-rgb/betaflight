@@ -89,7 +89,6 @@
 #define GRAVITY_CMSS        980.665f
 
 #define GPS_DOP_SCALE       0.01f
-#define GPS_DOP_MIN_VALID   100         // DOP is stored * 100; values below 1.0 are unset/unrealistic
 #define GPS_DOP_UNKNOWN_R_SCALE 100.0f  // Treat unknown DOP as 10x stddev, 100x variance
 
 // Timeout: if no measurement for this long, mark invalid
@@ -205,6 +204,7 @@ static uint32_t observationAge(bool seen, uint64_t last)
 
 #ifdef USE_GPS
 static uint16_t gpsStamp = 0;
+static uint16_t gpsVelocityStamp = 0;
 static gpsLocation_t armLocationGps;
 static bool gpsArmLocationSet = false;
 static float gpsAltOffsetCm = 0.0f;
@@ -321,6 +321,7 @@ void positionEstimatorInit(void)
 
 #ifdef USE_GPS
     gpsStamp = 0;
+    gpsVelocityStamp = 0;
     gpsArmLocationSet = false;
     gpsAltOffsetCm = 0.0f;
     gpsAltOffsetSet = false;
@@ -387,11 +388,10 @@ STATIC_UNIT_TESTED void getLinearAccelENU(float *accelEast, float *accelNorth, f
 }
 
 #ifdef USE_GPS
-// GPS measurement noise scaled by DOP. Unknown/unrealistically low DOP must not
-// be treated as excellent GPS, otherwise GPS can dominate optical-flow fusion.
+// DOP is stored * 100. Positive values below 100 are valid; zero means unavailable.
 static float gpsR(float baseR, uint16_t dop)
 {
-    if (dop < GPS_DOP_MIN_VALID) {
+    if (dop == 0) {
         return baseR * GPS_DOP_UNKNOWN_R_SCALE;
     }
 
@@ -401,7 +401,7 @@ static float gpsR(float baseR, uint16_t dop)
 
 static uint16_t gpsDopOrFallback(uint16_t preferredDop, uint16_t fallbackDop)
 {
-    return (preferredDop >= GPS_DOP_MIN_VALID) ? preferredDop : fallbackDop;
+    return (preferredDop != 0) ? preferredDop : fallbackDop;
 }
 #endif
 
@@ -432,6 +432,8 @@ static void feedGPSMeasurements(timeUs_t nowUs)
     if (!gpsHasNewData(&gpsStamp)) {
         return;
     }
+
+    const bool newVerticalVelocity = gpsHasNewVerticalVelocity(&gpsVelocityStamp);
 
     // Determine which measurements are allowed by source settings
 #if defined(USE_POSITION_HOLD) && !defined(USE_WING)
@@ -468,8 +470,12 @@ static void feedGPSMeasurements(timeUs_t nowUs)
 
         // GPS velocity (NED from UBX) -> ENU
         const float rVel = gpsR(R_GPS_VEL_BASE, xyDop);
-        kalmanUpdateVelocity(&kfEast, (float)gpsSol.velned.velE, rVel);
-        kalmanUpdateVelocity(&kfNorth, (float)gpsSol.velned.velN, rVel);
+        // NMEA's AGRICA velocity is asynchronous to GGA. Do not replay an old
+        // or invalid AGRICA vector on every position update.
+        if (gpsConfig()->provider != GPS_NMEA || newVerticalVelocity) {
+            kalmanUpdateVelocity(&kfEast, (float)gpsSol.velned.velE, rVel);
+            kalmanUpdateVelocity(&kfNorth, (float)gpsSol.velned.velN, rVel);
+        }
 
         lastXYMeasurementUs = nowUs;
         xyObservationSeen = true;
@@ -492,6 +498,10 @@ static void feedGPSMeasurements(timeUs_t nowUs)
 
         const float gpsRelativeAltCm = gpsSol.llh.altCm - gpsAltOffsetCm;
         kalmanUpdatePosition(&kfUp, gpsRelativeAltCm, gpsAltR);
+        if (newVerticalVelocity) {
+            // GPS Down and estimator Up have opposite signs; both use cm/s.
+            kalmanUpdateVelocity(&kfUp, -(float)gpsSol.velned.velD, gpsR(R_GPS_VEL_BASE, altDop));
+        }
         lastZMeasurementUs = nowUs;
         zObservationSeen = true;
         zObservationTimeUs = stateTimeUs;
