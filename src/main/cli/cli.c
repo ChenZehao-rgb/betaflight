@@ -6030,6 +6030,12 @@ RAM_CODE static void cliStatus(const char *cmdName, char *cmdline)
     cliPrintLinef("CONFIG: %s (%db / %db)", configurationStates[systemConfigMutable()->configurationState], getEEPROMConfigSize(), getEEPROMStorageSize());
     cliPrintLinefeed();
 
+#if defined(USE_BARO) || defined(USE_GPS) || defined(USE_RANGEFINDER)
+    if (!positionDelayConfigValid(positionConfig())) {
+        cliPrintLine("Position estimator unavailable: GPS delays must be within estimator_delay_max_ms (0-500 ms)");
+    }
+#endif
+
     // Devices
     cliPrint("DEVICES DETECTED:");
 #if defined(USE_SPI)

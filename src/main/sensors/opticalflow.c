@@ -24,6 +24,7 @@
 #include <math.h>
 
 #include "platform.h"
+#include "flight/position_estimator.h"
 
 #ifdef USE_OPTICALFLOW
 
@@ -228,6 +229,7 @@ void opticalflowProcess(void) {
         opticalflow.rawFlowRates = raw;
         opticalflow.processedFlowRates = processed;
         opticalflow.timeStampUs  = data.timeStampUs;
+        positionEstimatorCaptureOpticalFlow();
     }
 }
 

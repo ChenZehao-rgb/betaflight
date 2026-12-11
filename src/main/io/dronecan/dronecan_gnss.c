@@ -35,6 +35,7 @@
 #include "common/utils.h"
 
 #include "drivers/time.h"
+#include "flight/position_estimator.h"
 
 #include "io/dronecan/dronecan.h"
 #include "io/dronecan/dronecan_gnss.h"
@@ -251,6 +252,10 @@ static void handleFix2(CanardInstance *ins, CanardRxTransfer *t)
     // Leave write: fence before the final bump so everything above is visible.
     __asm volatile ("" ::: "memory");
     latestSeq++;
+
+    if (gpsConfig()->provider == GPS_DRONECAN && latest.numSat > 3) {
+        positionEstimatorCaptureGps(&latest, true, true, true, POSITION_GPS_TOW_UNKNOWN);
+    }
 }
 
 static void handleAuxiliary(CanardInstance *ins, CanardRxTransfer *t)

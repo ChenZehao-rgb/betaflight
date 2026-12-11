@@ -40,6 +40,44 @@ typedef struct positionEstimate3d_s {
 
 void positionEstimatorInit(void);
 void positionEstimatorUpdate(void);
+bool positionEstimatorHasPendingImu(void);
+
+// Cooperative producer hooks, called once per completed navigation sample.
+void positionEstimatorCaptureImu(void);
+void positionEstimatorCaptureGps(const gpsSolutionData_t *solution, bool position, bool horizontalVelocity,
+                                 bool verticalVelocity, uint32_t receiverTowMs);
+// Multiplier for the AHRS gravity correction. An unusable GNSS fit fades back to 1.
+float positionEstimatorGetAttitudeAccWeight(timeUs_t currentTimeUs);
+void positionEstimatorCaptureBaro(float altitudeCm);
+void positionEstimatorCaptureRangefinder(void);
+void positionEstimatorCaptureOpticalFlow(void);
+
+// Receiver epoch is separate from the estimator/TIMESYNC boot clock.
+#define POSITION_GPS_TOW_UNKNOWN UINT32_MAX
+typedef struct positionEstimatorGpsTiming_s {
+    uint64_t sampleTimeUs;
+    uint64_t receivedTimeUs;
+    uint64_t fusedTimeUs;          // KF epoch at correction (0 until corrected)
+    uint64_t fusionExecutionUs;    // Boot clock when the correction ran
+    uint32_t receiverTowMs;
+    float eastInnovation;          // cm or cm/s, matching the measurement kind
+} positionEstimatorGpsTiming_t;
+
+typedef struct positionEstimatorTiming_s {
+    uint64_t fusionTimeUs;
+    uint64_t outputTimeUs;
+    positionEstimatorGpsTiming_t gpsPosition;
+    positionEstimatorGpsTiming_t gpsVelocity;
+    uint32_t lateObservations;
+    uint32_t observationOverflows;
+    uint32_t imuTimingErrors;
+    uint32_t imuHistoryOverflows;
+    uint8_t imuCount;
+    uint8_t observationCount;
+    bool delayConfigValid;
+} positionEstimatorTiming_t;
+
+const positionEstimatorTiming_t *positionEstimatorGetTiming(void);
 
 // Request XY fusion (normally automatic from armed state / sensors / modes).
 // May re-initialize kfEast/kfNorth when transitioning to enabled; disabling stops prediction only.

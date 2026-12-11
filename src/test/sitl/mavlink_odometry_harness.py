@@ -4,9 +4,11 @@
 Requires pymavlink and the MAVLink-enabled SITL build documented in the protocol.
 Rates use FC boot time; localhost TCP does not certify a physical 921600 UART.
 """
+import argparse
 import collections
 import math
 import os
+import statistics
 import struct
 import sys
 import tempfile
@@ -20,6 +22,7 @@ from sitl_harness import FdmFeed, RcFeed, Sitl, FDM_PORT, HOME_LAT, HOME_LON, HO
 
 class StaticSensorFeed(FdmFeed):
     clock_rate = 1.0
+    motion_start = None
 
     def run(self):
         last = time.monotonic()
@@ -28,9 +31,14 @@ class StaticSensorFeed(FdmFeed):
             now = time.monotonic()
             simulation_time += (now - last) * self.clock_rate
             last = now
+            altitude, climb_rate = HOME_ALT_M, 0.0
+            if self.motion_start is not None:
+                elapsed = now - self.motion_start
+                altitude += 3 * max(0.0, elapsed - .15)
+                climb_rate = 3.0 if elapsed > .30 else 0.0
             packet = struct.pack('<18d', simulation_time,
                 0, 0, 0, 0, 0, -9.80665, math.sqrt(.5), 0, 0, math.sqrt(.5),
-                0, 0, 0, HOME_LON, HOME_LAT, HOME_ALT_M, 101325)
+                0, 0, climb_rate, HOME_LON, HOME_LAT, altitude, 101325)
             self.sock.sendto(packet, ('127.0.0.1', FDM_PORT))
             time.sleep(.0005)
 
@@ -57,7 +65,8 @@ def health(msg):
                 sequence=struct.unpack_from('<I', p, 4)[0],
                 reset=struct.unpack_from('<I', p, 8)[0],
                 time=struct.unpack_from('<Q', p, 12)[0],
-                xy_age=struct.unpack_from('<I', p, 20)[0])
+                xy_age=struct.unpack_from('<I', p, 20)[0],
+                z_age=struct.unpack_from('<I', p, 24)[0])
 
 
 def rate(times):
@@ -102,21 +111,46 @@ def imu_rate_and_fields(data, expected):
     print(f'HIGHRES_IMU={observed:.3f}Hz; unique acquisition timestamps, SI units and FRD fields validated', flush=True)
 
 
+def checkDelayedClimb(link, feed):
+    feed.motion_start = time.monotonic()
+    data = collect(link, 6)
+    states = [m for m in data['ODOMETRY'] if m.host_receive_time > feed.motion_start + 4]
+    assert len(states) > 100
+    assert all(b.time_usec > a.time_usec for a, b in zip(states, states[1:]))
+    age = [health(m)['z_age'] for m in data['V2_EXTENSION'] if m.message_type == 0xBF01]
+    assert all(400000 <= a < 575000 for a in age), (min(age), max(age))
+    errors = [-m.z - 3 * (m.host_receive_time - feed.motion_start) for m in states]
+    median_error = statistics.median(errors)
+    speed = statistics.median(-m.vz for m in states)
+    assert abs(median_error) < .20, median_error
+    assert abs(speed - 3) < .12, speed
+    print(f'PASS: compensated SITL climb position residual {median_error:+.3f} m, altitude velocity {speed:.3f} m/s, GPS age {min(age)}–{max(age)} us', flush=True)
+
+
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('firmware')
+    parser.add_argument('--delay-compensation', action='store_true')
+    args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix='bf-odometry-') as directory:
-        sitl = Sitl(sys.argv[1], directory)
+        sitl = Sitl(args.firmware, directory)
         feed = StaticSensorFeed()
         receiver = RcFeed()
         receiver.set(7, 1950) # Exercise CH8 telemetry while ARM remains low.
         link = None
         try:
-            sitl.provision(['feature TELEMETRY', 'feature GPS',
+            config = ['feature TELEMETRY', 'feature GPS',
                 'serial 1 512 115200 115200 921600 115200',
                 'set mavlink_pos_rate = 10',
                 'set mavlink_imu_rate = 100',
                 'set mavlink_ext_status_rate = 2', 'set mavlink_rc_chan_rate = 1',
                 'set mavlink_extra2_rate = 2', 'set mavlink_extra3_rate = 1',
-                'set msp_override_timeout_ms = 50'])
+                'set msp_override_timeout_ms = 50']
+            if args.delay_compensation:
+                config += ['set altitude_source = GPS_ONLY',
+                           'set gps_pos_delay_ms = 150', 'set gps_vel_delay_ms = 300',
+                           'set estimator_delay_max_ms = 400']
+            sitl.provision(config)
             feed.start()
             receiver.start()
             sitl.start()
@@ -175,6 +209,9 @@ def main():
             assert len(paired) > .8*len(h)
             assert all(bytime[m['time']].reset_counter == m['reset']%256 for m in paired)
             print(f'Validated {len(odo)} ODOMETRY, {len(h)} health, {len(paired)} paired state epochs', flush=True)
+            if args.delay_compensation:
+                checkDelayedClimb(link, feed)
+                return
             for old_id in [2,24,30,65,74,137]:
                 ack, _ = command(link, 511, old_id, 10000)
                 assert ack.result == mavutil.mavlink.MAV_RESULT_DENIED, old_id

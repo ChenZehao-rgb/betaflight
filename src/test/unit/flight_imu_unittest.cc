@@ -64,7 +64,7 @@ extern "C" {
     void imuUpdateEulerAngles(void);
     void imuMahonyAHRSupdate(float dt,
                              float gx, float gy, float gz,
-                             bool useAcc, float ax, float ay, float az,
+                             float accWeight, float ax, float ay, float az,
                              float headingErrMag, float headingErrCog,
                              const float dcmKpGain);
     float imuCalcMagErr(void);
@@ -190,6 +190,7 @@ TEST(FlightImuTest, TestSmallAngle)
     imuConfigMutable()->small_angle = 25;
     imuConfigure(0, 0);
     attitudeIsEstablished = true;
+    quaternion_from_axis_angle(&q, DEGREES_TO_RADIANS(26), 0, 1, 0);
 
     // and
     memset(&rMat, 0.0, sizeof(float) * 9);
@@ -250,7 +251,7 @@ testing::AssertionResult DoubleNearWrapPredFormat(const char* expr1, const char*
 class MahonyFixture : public ::testing::Test {
 protected:
     vector3_t gyro;
-    bool useAcc;
+    float accWeight;
     vector3_t acc;
     bool useMag;
     vector3_t magEF;
@@ -260,7 +261,7 @@ protected:
     float dt;
     void SetUp() override {
         vector3Zero(&gyro);
-        useAcc = false;
+        accWeight = 0.0f;
 	useMag = false;
 	vector3Zero(&acc);
         cogGain = 0.0;   // no cog
@@ -309,7 +310,7 @@ protected:
 
             imuMahonyAHRSupdate(dt,
                                 gyro.x, gyro.y, gyro.z,
-                                useAcc, acc.x, acc.y, acc.z,
+                                accWeight, acc.x, acc.y, acc.z,
                                 headingErrMag, headingErrCog,
                                 dcmKp);
             imuUpdateEulerAngles();
@@ -328,6 +329,26 @@ protected:
 
 class YawTest: public MahonyFixture, public testing::WithParamInterface<float> {
 };
+
+TEST_F(MahonyFixture, AccWeightScalesTiltFeedbackAndPreservesGyroAndHeading)
+{
+    // Level attitude; specific force with +0.2 g forward makes a pitch innovation.
+    const float ax = 0.2f;
+    const float ay = 0.0f;
+    const float az = 1.0f;
+    const float magError = 0.3f;
+    const float courseError = 0.2f;
+    const vector3_t rates = {{0.1f, -0.2f, 0.05f}};
+    for (const float weight : {0.0f, 0.25f, 1.0f}) {
+        setOrientationAA(0, {{1, 0, 0}});
+        imuMahonyAHRSupdate(dt, rates.x, rates.y, rates.z, weight, ax, ay, az,
+                            magError, courseError, dcmKp);
+        // Ratios cancel quaternion normalization for this step from the identity.
+        EXPECT_NEAR(0.5f * dt * rates.x, q.x / q.w, 1e-7f);
+        EXPECT_NEAR(0.5f * dt * (rates.y - dcmKp * weight * ax / sqrtf(1.0f + ax * ax)), q.y / q.w, 1e-7f);
+        EXPECT_NEAR(0.5f * dt * (rates.z + dcmKp * (magError + courseError)), q.z / q.w, 1e-7f);
+    }
+}
 
 TEST_P(YawTest, TestCogAlign)
 {
@@ -387,6 +408,7 @@ INSTANTIATE_TEST_SUITE_P(
 
 static uint32_t simulated_time_us = 0;
 static bool compass_usable = true;
+static float gnssAccWeight = 1.0f;
 
 TEST(FlightImuTest, MagneticHeadingRequiresRecentUsableCorrection) {
 	imuInit();
@@ -395,7 +417,7 @@ TEST(FlightImuTest, MagneticHeadingRequiresRecentUsableCorrection) {
 	acc.isAccelUpdatedAtLeastOnce = true;
 	acc.accADC = vector3_t{{0.0f, 0.0f, 1.0f}};
 	mag.magADC = vector3_t{{1.0f, 0.0f, 0.5f}};
-	q = quaternion_t{1.0f, 0.0f, 0.0f, 0.0f};
+	q = quaternion_t{{1.0f, 0.0f, 0.0f, 0.0f}};
 	imuComputeRotationMatrix();
 	simulated_time_us = 1000;
 	imuUpdateAttitude(simulated_time_us);
@@ -410,6 +432,42 @@ TEST(FlightImuTest, MagneticHeadingRequiresRecentUsableCorrection) {
 	imuInit();
 	EXPECT_FALSE(imuIsMagHeadingValid());
 	simulated_time_us = 0;
+}
+
+TEST(FlightImuTest, GnssAccWeightRespectsArmingConfigAndOriginalMagnitudeGate)
+{
+    const acc_t previousAcc = acc;
+    const uint8_t previousDebug = debugMode;
+    const uint8_t previousArmingFlags = armingFlags;
+    const uint8_t previousSetting = imuConfig()->acc_gnss_weight;
+    debugMode = DEBUG_ATTITUDE_ACC_WEIGHT;
+    acc.isAccelUpdatedAtLeastOnce = true;
+    acc.accADC = vector3_t{{0.0f, 0.0f, 1.0f}};
+    acc.accMagnitude = 1.0f;
+    gnssAccWeight = 0.25f;
+    auto update = []() {
+        simulated_time_us += 10000;
+        imuUpdateAttitude(simulated_time_us);
+        return debug[2];
+    };
+
+    imuConfigMutable()->acc_gnss_weight = true;
+    DISABLE_ARMING_FLAG(ARMED);
+    EXPECT_EQ(1000, update());
+    ENABLE_ARMING_FLAG(ARMED);
+    EXPECT_EQ(250, update());
+    imuConfigMutable()->acc_gnss_weight = false;
+    EXPECT_EQ(1000, update());
+    imuConfigMutable()->acc_gnss_weight = true;
+    acc.accMagnitude = 1.1f;
+    EXPECT_EQ(0, update());
+    EXPECT_EQ(0, debug[1]);
+
+    imuConfigMutable()->acc_gnss_weight = previousSetting;
+    gnssAccWeight = 1.0f;
+    armingFlags = previousArmingFlags;
+    debugMode = previousDebug;
+    acc = previousAcc;
 }
 
 // STUBS
@@ -470,6 +528,8 @@ extern "C" {
     float getRcDeflectionAbs(int) { return 0.0f; }
 
     void positionEstimatorInit(void) { }
+    void positionEstimatorCaptureImu(void) { }
+    float positionEstimatorGetAttitudeAccWeight(timeUs_t) { return gnssAccWeight; }
     void positionEstimatorUpdate(void) { }
     void positionEstimatorResetZ(void) { }
     bool positionEstimatorIsValidZ(void) { return false; }
@@ -477,4 +537,79 @@ extern "C" {
     float positionEstimatorGetAltitudeDerivative(void) { return 0.0f; }
     static positionEstimate3d_t stubEstimate = {};
     const positionEstimate3d_t *positionEstimatorGetEstimate(void) { return &stubEstimate; }
+}
+
+TEST(ImuConfig, VersionThreeRecordKeepsLegacySettingsAndDefaultsGnssWeightOff)
+{
+    const pgRegistry_t *reg = pgFind(PG_IMU_CONFIG);
+    ASSERT_NE(nullptr, reg);
+    ASSERT_EQ(3, pgVersion(reg));
+    const imuConfig_t legacy = {
+        .imu_dcm_kp = 1678,
+        .imu_dcm_ki = 35,
+        .mag_declination = -40,
+        .trust_mag = true,
+        .reserved = 0xff, // Old v3 padding can contain any value.
+    };
+    auto *config = imuConfigMutable();
+    config->acc_gnss_weight = true;
+    ASSERT_EQ(10u, offsetof(imuConfig_t, acc_gnss_weight));
+    ASSERT_TRUE(pgLoad(reg, &legacy, offsetof(imuConfig_t, acc_gnss_weight), 3));
+    EXPECT_EQ(1678, config->imu_dcm_kp);
+    EXPECT_EQ(35, config->imu_dcm_ki);
+    EXPECT_EQ(-40, config->mag_declination);
+    EXPECT_TRUE(config->trust_mag);
+    EXPECT_FALSE(config->acc_gnss_weight);
+
+    config->acc_gnss_weight = true;
+    imuConfig_t stored;
+    const int storedSize = pgStore(reg, &stored, sizeof(stored));
+    ASSERT_EQ(sizeof(stored), storedSize);
+    pgReset(reg);
+    EXPECT_FALSE(config->acc_gnss_weight);
+    ASSERT_TRUE(pgLoad(reg, &stored, storedSize, 3));
+    EXPECT_TRUE(config->acc_gnss_weight);
+    pgReset(reg);
+}
+
+TEST(PositionConfig, ShortVersionSevenRecordKeepsLegacySettingsAndZeroDelays)
+{
+    const pgRegistry_t *reg = pgFind(PG_POSITION);
+    ASSERT_NE(nullptr, reg);
+    ASSERT_EQ(7, pgVersion(reg));
+    const positionConfig_t legacy = {
+        .altitude_source = ALTITUDE_SOURCE_GPS_ONLY,
+        .altitude_prefer_baro = 37,
+        .altitude_lpf = 415,
+        .altitude_d_lpf = 512,
+        .rangefinder_max_range_cm = 317,
+    };
+    auto *config = positionConfigMutable();
+    config->gps_pos_delay_ms = 150;
+    config->gps_vel_delay_ms = 300;
+    config->estimator_delay_max_ms = 400;
+    ASSERT_EQ(8u, offsetof(positionConfig_t, gps_pos_delay_ms));
+    ASSERT_TRUE(pgLoad(reg, &legacy, offsetof(positionConfig_t, gps_pos_delay_ms), 7));
+    EXPECT_EQ(ALTITUDE_SOURCE_GPS_ONLY, config->altitude_source);
+    EXPECT_EQ(37, config->altitude_prefer_baro);
+    EXPECT_EQ(415, config->altitude_lpf);
+    EXPECT_EQ(512, config->altitude_d_lpf);
+    EXPECT_EQ(317, config->rangefinder_max_range_cm);
+    EXPECT_EQ(0, config->gps_pos_delay_ms);
+    EXPECT_EQ(0, config->gps_vel_delay_ms);
+    EXPECT_EQ(0, config->estimator_delay_max_ms);
+
+    config->gps_pos_delay_ms = 150;
+    config->gps_vel_delay_ms = 300;
+    config->estimator_delay_max_ms = 400;
+    positionConfig_t stored;
+    const int storedSize = pgStore(reg, &stored, sizeof(stored));
+    ASSERT_EQ(sizeof(stored), storedSize);
+    pgReset(reg);
+    EXPECT_EQ(0, config->gps_vel_delay_ms);
+    ASSERT_TRUE(pgLoad(reg, &stored, storedSize, 7));
+    EXPECT_EQ(150, config->gps_pos_delay_ms);
+    EXPECT_EQ(300, config->gps_vel_delay_ms);
+    EXPECT_EQ(400, config->estimator_delay_max_ms);
+    pgReset(reg);
 }

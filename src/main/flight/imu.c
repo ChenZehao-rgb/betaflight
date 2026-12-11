@@ -40,6 +40,7 @@
 
 #include "flight/gps_rescue.h"
 #include "flight/imu.h"
+#include "flight/position_estimator.h"
 #include "flight/mixer.h"
 #include "flight/pid.h"
 #include "fc/rc.h"
@@ -136,6 +137,7 @@ PG_RESET_TEMPLATE(imuConfig_t, imuConfig,
     .imu_process_denom = 2,
     .mag_declination = 0,
     .trust_mag = false, // user must set to true for mag to be accepted as a heading source
+    .acc_gnss_weight = false,
 );
 
 static void imuQuaternionComputeProducts(quaternion_t *quat, quaternionProducts *quatProd)
@@ -255,22 +257,22 @@ static float invSqrt(float x)
 }
 
 // g[xyz] - gyro reading, in rad/s
-// useAcc, a[xyz] - accelerometer reading, direction only, normalized internally
+// accWeight (0..1), a[xyz] - confidence and body-frame specific force; only its direction is used
 // headingErrMag - heading error (in earth frame) derived from magnetometter, rad/s around Z axis (* dcmKpGain)
 // headingErrCog - heading error (in earth frame) derived from CourseOverGround, rad/s around Z axis (* dcmKpGain)
 // dcmKpGain - gain applied to all error sources
 STATIC_UNIT_TESTED void imuMahonyAHRSupdate(float dt,
                                 float gx, float gy, float gz,
-                                bool useAcc, float ax, float ay, float az,
+                                float accWeight, float ax, float ay, float az,
                                 float headingErrMag, float headingErrCog,
                                 const float dcmKpGain)
 {
     static float integralFBx = 0.0f,  integralFBy = 0.0f, integralFBz = 0.0f;    // integral error terms scaled by Ki
 
-    // Calculate general spin rate (rad/s)
+    // Calculate general spin rate (rad/s) 当前角速度的大小
     const float spin_rate = sqrtf(sq(gx) + sq(gy) + sq(gz));
 
-    float ex = 0, ey = 0, ez = 0;
+    float ex = 0, ey = 0, ez = 0; //三个机体系方向的姿态误差
 
     // Add error from magnetometer and Cog
     // The earth-Up row (NWU_U) of rMat is earth-up expressed in the body frame,
@@ -279,24 +281,25 @@ STATIC_UNIT_TESTED void imuMahonyAHRSupdate(float dt,
     ey += rMat.m[NWU_U][Y] * (headingErrCog + headingErrMag);
     ez += rMat.m[NWU_U][Z] * (headingErrCog + headingErrMag);
 
-    // Use measured acceleration vector
-    float recipAccNorm = sq(ax) + sq(ay) + sq(az);
-    if (useAcc && recipAccNorm > 0.01f) {
-        // Normalise accelerometer measurement; useAcc is true when all smoothed acc axes are within 20% of 1G
-        recipAccNorm = invSqrt(recipAccNorm);
-
-        ax *= recipAccNorm;
-        ay *= recipAccNorm;
-        az *= recipAccNorm;
+    const float accNormSq = sq(ax) + sq(ay) + sq(az);
+    if (accWeight > 0.0f && accNormSq > 0.01f) {
+        // Scale the normalized specific force before its cross product so only tilt feedback is weighted.
+        const float scale = accWeight * invSqrt(accNormSq);
+        ax *= scale;
+        ay *= scale;
+        az *= scale;
 
         // Error is sum of cross product between estimated direction and measured direction of gravity.
         // The earth-Up row (NWU_U) is the estimated gravity/up direction in the body frame.
+        // 姿态误差=加速度计比力方向与估计的姿态方向的叉积
         ex += (ay * rMat.m[NWU_U][Z] - az * rMat.m[NWU_U][Y]);
         ey += (az * rMat.m[NWU_U][X] - ax * rMat.m[NWU_U][Z]);
         ez += (ax * rMat.m[NWU_U][Y] - ay * rMat.m[NWU_U][X]);
     }
 
     // Compute and apply integral feedback if enabled
+    // 默认配置：.imu_dcm_kp = 2500, .imu_dcm_ki = 0,
+    // dcmKpGain = 0.25, dcmKiGain = 0 没有启用积分，只有比例控制
     if (imuRuntimeConfig.imuDcmKi > 0.0f) {
         // Stop integrating if spinning beyond the certain limit
         if (spin_rate < DEGREES_TO_RADIANS(SPIN_RATE_LIMIT)) {
@@ -784,10 +787,22 @@ static void imuCalculateEstimatedAttitude(timeUs_t currentTimeUs)
         gyroAverage[axis] = gyroGetFilteredDownsampled(axis);
     }
 
-    const bool useAcc = imuIsAccelerometerHealthy(); // all smoothed accADC values are within 10% of 1G
+    const bool useAcc = imuIsAccelerometerHealthy();
+    float accWeight = 1.0f;
+#ifdef USE_GPS
+    if (imuConfig()->acc_gnss_weight && ARMING_FLAG(ARMED)) {
+        accWeight = positionEstimatorGetAttitudeAccWeight(currentTimeUs);
+    }
+#endif
+    if (!useAcc) {
+        accWeight = 0.0f;
+    }
+    DEBUG_SET(DEBUG_ATTITUDE_ACC_WEIGHT, 0, lrintf(acc.accMagnitude * 1000.0f));
+    DEBUG_SET(DEBUG_ATTITUDE_ACC_WEIGHT, 1, useAcc);
+    DEBUG_SET(DEBUG_ATTITUDE_ACC_WEIGHT, 2, lrintf(accWeight * 1000.0f));
     imuMahonyAHRSupdate(dt,
                         DEGREES_TO_RADIANS(gyroAverage[X]), DEGREES_TO_RADIANS(gyroAverage[Y]), DEGREES_TO_RADIANS(gyroAverage[Z]),
-                        useAcc, acc.accADC.x, acc.accADC.y, acc.accADC.z,
+                        accWeight, acc.accADC.x, acc.accADC.y, acc.accADC.z,
                         magErr, cogErr,
                         imuCalcKpGain(currentTimeUs, useAcc, gyroAverage));
 
@@ -825,6 +840,9 @@ void imuUpdateAttitude(timeUs_t currentTimeUs)
         imuUpdated = false;
 #endif
         imuCalculateEstimatedAttitude(currentTimeUs);
+#if defined(USE_BARO) || defined(USE_GPS) || defined(USE_RANGEFINDER)
+        positionEstimatorCaptureImu();
+#endif
         IMU_UNLOCK;
 
         // Update the throttle correction for angle and supply it to the mixer

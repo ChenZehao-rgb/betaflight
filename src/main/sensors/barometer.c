@@ -53,6 +53,7 @@
 #include "drivers/time.h"
 
 #include "fc/runtime_config.h"
+#include "flight/position_estimator.h"
 
 #include "sensors/sensors.h"
 
@@ -514,6 +515,7 @@ uint32_t baroUpdate(timeUs_t currentTimeUs)
                     performBaroCalibrationCycle(altitude);
                     baro.altitude = 0.0f;
                 }
+                positionEstimatorCaptureBaro(baro.altitude);
             } else {
                 // return 0 during calibration, reuse last value otherwise
                 if (!baroIsCalibrated()) {

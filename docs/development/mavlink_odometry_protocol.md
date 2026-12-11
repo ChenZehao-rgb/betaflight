@@ -181,7 +181,7 @@ SITL does not establish physical UART rates or flight behaviour.
 
 | Field | Meaning |
 |---|---|
-| time_usec | 64-bit FC boot us, start of the completed position-estimator update |
+| time_usec | 64-bit FC boot us at the latest valid navigation IMU epoch |
 | frame_id | MAV_FRAME_LOCAL_NED (1) |
 | child_frame_id | MAV_FRAME_BODY_FRD (12) |
 | x,y,z | North, East, Down position, m |
@@ -198,8 +198,8 @@ estimator lacks attitude/rate covariance, so no complete 6x6 covariance can be
 reported. Actual translational diagonals are provided in health. This uses the
 [MAVLink ODOMETRY unknown covariance/quality semantics](https://mavlink.io/en/messages/common.html#ODOMETRY).
 
-Position and velocity exclusively come from `positionEstimatorGetEstimate()` after
-the original Kalman update, scaled by 0.01 from cm/cm/s. ENU→NED is `[N,E,-U]`.
+Position and velocity come from the estimator's current-epoch prediction,
+scaled by 0.01 from cm/cm/s. ENU→NED is `[N,E,-U]`.
 No raw GPS values substitute for the posterior. `getQuaternion()` gives BF body→NWU;
 conjugating its rotation with diag(1,-1,-1) gives wire `[w,x,-y,-z]`. This matches
 reference ATTITUDE (roll,-pitch,heading). Velocity is `R_NED_FRD^T * [vN,vE,-vU]`,
@@ -221,13 +221,12 @@ origin extension below; it dispatches private subtypes before health validation.
 
 ## Snapshot and clock boundaries
 
-`positionEstimatorUpdate()` remains at TASK_ALTITUDE_RATE_HZ=100. It records the
-update epoch before prediction/correction and publishes a snapshot at completion.
-Position, velocity, covariance, trust and validity belong to that update. Attitude
-and filtered gyro are the latest scheduler samples read at completion, **not
-interpolated or hardware synchronized** with each other or GPS/barometer/IMU. V1
-does not encode their individual sensor ages. Time denotes an estimator epoch,
-not GPS/UTC/hardware-sample time or UART send time.
+The 100 Hz attitude task captures filtered acceleration, attitude and body rates
+as a navigation IMU sample. The 100 Hz position/altitude task publishes position,
+velocity, covariance and trust propagated to the newest sample's epoch. The
+snapshot carries attitude and body rates from that sample. These are cooperative
+task timestamps with separate sensor/filter latencies. See the
+[estimator delay compensation notes](position_estimator_delay_compensation.md).
 
 Producer/consumer run in the cooperative FC scheduler, not interrupts. The read-only
 snapshot is valid until the next update/reset; concurrent readers require additional
@@ -355,13 +354,10 @@ zero. These do not declare sensor health/accuracy. gps_fix_type is 0 if no GPS s
 1 if no fix, 3 if base GPS_FIX is set. The base solution does not retain RTK/2D type;
 no such precision classification is invented.
 
-Ages track the original `lastXYMeasurementUs`/`lastZMeasurementUs` Kalman-update
-events. Seen flags handle t=0; 64-bit bookkeeping avoids wrapping stale ages into
-fresh ones. Never observed/saturated age is UINT32_MAX. Age is **at state_time_usec**;
-receivers add elapsed time since that epoch. Existing fusion can reuse the latest
-barometer/rangefinder/flow value every update: these are accepted-fusion-update ages,
-**not independent physical-sensor freshness proof**. GPS uses gpsHasNewData().
-Those algorithms are unchanged.
+Ages are measured from the sample epoch of the last successfully fused XY or Z
+observation to `state_time_usec`. GPS sample time uses the configured fixed delay.
+Other sensors use local generation time. Receivers add time elapsed since the
+state epoch to obtain current age. An unseen or saturated age is UINT32_MAX.
 
 XY validity retains its original 2-second timeout and is false when fusion is
 disabled (normally disarmed). ROS independently checks state/observation ages,
@@ -600,9 +596,8 @@ LTO can inline/remove the unused public getter, so inspect the symbol with a deb
 Remaining boundaries: physical UART frames/baud/congestion and board CPU margin
 are **not verified**; no hardware was connected. Tests establish v2 wire bytes in
 the real software TX path and SITL TCP stream, not physical UART delivery. Enqueue
-latency counters exist, but hardware latency distribution is unmeasured. Snapshot
-state epochs are preserved; attitude/gyro are latest scheduler samples rather than
-strictly synchronized measurements. True physical-sensor freshness, actual fusion
+latency counters exist, but hardware latency distribution is unmeasured. The snapshot shares a navigation epoch across position, velocity and attitude, with
+individual sensor and filter latencies still present. True physical-sensor freshness, actual fusion
 accuracy, ROS subscriber integration and flight behavior still require their own
 validation. Default MSP timeout remains 300ms; a deployed 50ms watchdog requires
 explicit configuration/readback as documented above.

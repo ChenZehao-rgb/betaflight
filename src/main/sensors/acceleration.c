@@ -123,8 +123,6 @@ static inline void postProcessAccelerometer(void)
 
 void accUpdate(timeUs_t currentTimeUs)
 {
-    UNUSED(currentTimeUs);
-
     if (!acc.dev.readFn(&acc.dev)) {
         return;
     }
@@ -159,6 +157,7 @@ void accUpdate(timeUs_t currentTimeUs)
     }
 #endif
 
+    acc.sampleTimeUs = currentTimeUs;
     acc.isAccelUpdatedAtLeastOnce = true;
 }
 

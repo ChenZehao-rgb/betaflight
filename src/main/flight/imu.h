@@ -65,6 +65,8 @@ typedef struct imuConfig_s {
     uint8_t imu_process_denom;
     int16_t mag_declination;      // Magnetic declination in degrees * 10
     bool trust_mag;      // default to false, to indicate that the user has calibrated and validated their mag
+    uint8_t reserved;    // Preserve the trailing padding of existing PG v3 records.
+    uint8_t acc_gnss_weight;      // Reduce accelerometer tilt feedback during GNSS-observed maneuvers.
 } imuConfig_t;
 
 PG_DECLARE(imuConfig_t, imuConfig);

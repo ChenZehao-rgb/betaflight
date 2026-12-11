@@ -103,6 +103,9 @@ PG_RESET_TEMPLATE(positionConfig_t, positionConfig,
     .altitude_lpf = 300,
     .altitude_d_lpf = 300,
     .rangefinder_max_range_cm = 400,
+    .gps_pos_delay_ms = 0,
+    .gps_vel_delay_ms = 0,
+    .estimator_delay_max_ms = 0,
 );
 
 #if defined(USE_BARO) || defined(USE_GPS) || defined(USE_RANGEFINDER)

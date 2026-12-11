@@ -25,6 +25,7 @@
 #include <math.h>
 
 #include "platform.h"
+#include "flight/position_estimator.h"
 
 #ifdef USE_GPS
 
@@ -1394,6 +1395,7 @@ static void updateVirtualGPS(void)
 {
     const uint32_t updateInterval = 100; // 100ms 10Hz update time interval
     static uint32_t nextUpdateTime = 0;
+    static uint32_t lastPublishedCount;
 
     if (cmp32(gpsData.now, nextUpdateTime) > 0) {
         // Freshness is a feeder-thread counter, checked against this task's
@@ -1414,7 +1416,7 @@ static void updateVirtualGPS(void)
             if (gpsData.state == GPS_STATE_INITIALIZED || gpsData.state == GPS_STATE_DETECT_BAUD) {
                 gpsSetState(GPS_STATE_RECEIVING_DATA);
             }
-            getVirtualGPS(&gpsSol);
+            const uint32_t publishedCount = getVirtualGPS(&gpsSol);
             gpsSol.time = gpsData.now;
 
             gpsData.lastNavMessage = gpsData.now;
@@ -1422,6 +1424,10 @@ static void updateVirtualGPS(void)
 
             if (gpsSol.numSat > 3) {
                 gpsSetFixState(GPS_FIX);
+                if (lastPublishedCount != publishedCount) {
+                    positionEstimatorCaptureGps(&gpsSol, true, true, true, POSITION_GPS_TOW_UNKNOWN);
+                    lastPublishedCount = publishedCount;
+                }
             } else {
                 gpsSetFixState(0);
             }
@@ -1845,6 +1851,7 @@ typedef struct gpsDataNmea_s {
     uint8_t numSat;
     int32_t altitudeCm;
     bool altitudeValid;
+    bool fixValid;
     uint16_t speed;
     uint16_t pdop;
     uint16_t hdop;
@@ -1879,7 +1886,7 @@ static void parseFieldNmea(gpsDataNmea_t *data, char *str, uint8_t gpsFrame, uin
             if (str[0] == 'W') data->longitude *= -1;
             break;
         case 6:
-            gpsSetFixState(str[0] > '0');
+            data->fixValid = str[0] >= '1' && str[0] <= '9';
             break;
         case 7:
             data->numSat = grab_fields(str, 0);
@@ -1981,6 +1988,7 @@ static bool writeGpsSolutionNmea(gpsSolutionData_t *sol, const gpsDataNmea_t *da
     switch (gpsFrame) {
 
     case FRAME_GGA:
+        gpsSetFixState(data->fixValid);
         if (!data->altitudeValid) {
             return false;
         }
@@ -1993,6 +2001,7 @@ static bool writeGpsSolutionNmea(gpsSolutionData_t *sol, const gpsDataNmea_t *da
             sol->numSat = data->numSat;
             sol->llh.altCm = data->altitudeCm;
             sol->dop.hdop = data->hdop;
+            positionEstimatorCaptureGps(sol, true, false, false, POSITION_GPS_TOW_UNKNOWN);
         }
         navDeltaTimeMs = (msInTenSeconds + data->time - gpsData.lastNavSolTs) % msInTenSeconds;
         gpsData.lastNavSolTs = data->time;
@@ -2070,6 +2079,24 @@ static uint8_t agricVelocityFields;
 static bool agricSpeedValid;
 static uint32_t agricCrc, agricReceivedCrc;
 static uint8_t agricCrcDigits;
+static bool agricGpsTimeValid;
+static uint32_t agricTowMs;
+
+static uint32_t agricUnsignedField(uint32_t maximum)
+{
+    if (!agricOffset) {
+        return POSITION_GPS_TOW_UNKNOWN;
+    }
+    uint32_t value = 0;
+    for (unsigned i = 0; i < agricOffset; ++i) {
+        const unsigned digit = (unsigned)(agricField[i] - '0');
+        if (digit > 9 || value > (maximum - digit) / 10U) {
+            return POSITION_GPS_TOW_UNKNOWN;
+        }
+        value = value * 10U + digit;
+    }
+    return value;
+}
 
 static int gpsHexDigit(char c)
 {
@@ -2126,6 +2153,8 @@ static bool gpsNewFrameAgri(char c)
         agricFieldIndex = agricOffset = agricVelocityFields = agricCrcDigits = 0;
         agricCrc = agricReceivedCrc = 0;
         agricSpeedValid = false;
+        agricGpsTimeValid = false;
+        agricTowMs = POSITION_GPS_TOW_UNKNOWN;
         return false;
     }
     if (c == '\r' || c == '\n') {
@@ -2133,6 +2162,10 @@ static bool gpsNewFrameAgri(char c)
             const bool valid = agricFrameValid && agricVelocityFields == 15 && agricSpeedValid;
             if (valid) {
                 gpsSol.velned = agricVelocity;
+                gpsSol.acc.sAcc = 0; // No per-epoch speed accuracy decoded from this frame.
+                if (STATE(GPS_FIX)) {
+                    positionEstimatorCaptureGps(&gpsSol, false, true, true, agricTowMs);
+                }
             }
             // An invalid solution is not a measured zero velocity.
             gpsMarkVerticalVelocity(valid);
@@ -2162,6 +2195,14 @@ static bool gpsNewFrameAgri(char c)
         if (!agricInPayload) {
             if (agricFieldIndex == 0) {
                 agricIsAgrica = strcmp(agricField, "AGRICA") == 0;
+            } else if (agricFieldIndex == 2) {
+                agricGpsTimeValid = strcmp(agricField, "GPS") == 0 || strcmp(agricField, "GPST") == 0;
+            } else if (agricFieldIndex == 3) {
+                agricGpsTimeValid = agricGpsTimeValid && strcmp(agricField, "FINE") == 0;
+            } else if (agricFieldIndex == 4) {
+                agricGpsTimeValid = agricGpsTimeValid && agricUnsignedField(UINT16_MAX) != POSITION_GPS_TOW_UNKNOWN;
+            } else if (agricFieldIndex == 5 && agricGpsTimeValid) {
+                agricTowMs = agricUnsignedField(7U * 24 * 60 * 60 * 1000 - 1);
             }
             if (c == ';') {
                 agricInPayload = true;
@@ -2213,6 +2254,7 @@ static bool gpsNewFrameNMEA(char c)
 
     case '$':
         gps_msg.altitudeValid = false;
+        gps_msg.fixValid = false;
         gps_msg.hdop = 0;
         checksum_param = 0;
         param = 0;
@@ -2743,6 +2785,9 @@ static bool UBLOX_parse_gps(void)
     switch (CLSMSG(ubxRcvMsgClass, ubxRcvMsgID)) {
 
     case CLSMSG(CLASS_NAV, MSG_NAV_PVT):
+        if (ubxRcvMsgPayloadLength < 84) { // Older u-blox receivers use the 84-byte NAV-PVT payload.
+            return false;
+        }
 #ifdef USE_DASHBOARD
         *dashboardGpsPacketLogCurrentChar = DASHBOARD_LOG_UBLOX_SOL;
 #endif
@@ -2775,6 +2820,9 @@ static bool UBLOX_parse_gps(void)
         gpsSol.velned.velD = (int16_t)(ubxRcvMsgPayload.ubxNavPvt.velD / 10); // cm/s
         gpsMarkVerticalVelocity(ubxHaveNewValidFix);
         ubxHaveNewSpeed = true;
+        if (ubxHaveNewValidFix) {
+            positionEstimatorCaptureGps(&gpsSol, true, true, true, gpsSol.time);
+        }
         // Store GPS date/time for telemetry, applying nano correction per u-blox spec.
         gpsDateTimeFromNavPvt(&gpsSol.dateTime, &ubxRcvMsgPayload.ubxNavPvt);
 #ifdef USE_RTC_TIME
@@ -2822,6 +2870,9 @@ static bool UBLOX_parse_gps(void)
         gpsData.ubloxM9orAbove = gpsData.platformVersion >= UBX_VERSION_M9;
         break;
     case CLSMSG(CLASS_NAV, MSG_NAV_POSLLH):
+        if (ubxRcvMsgPayloadLength < sizeof(ubxNavPosllh_t)) {
+            return false;
+        }
 #ifdef USE_DASHBOARD
         *dashboardGpsPacketLogCurrentChar = DASHBOARD_LOG_UBLOX_POSLLH;
 #endif
@@ -2833,6 +2884,9 @@ static bool UBLOX_parse_gps(void)
         calculateNavInterval();
         gpsSetFixState(ubxHaveNewValidFix);
         ubxHaveNewPosition = true;
+        if (ubxHaveNewValidFix) {
+            positionEstimatorCaptureGps(&gpsSol, true, false, false, gpsSol.time);
+        }
         break;
     case CLSMSG(CLASS_NAV, MSG_NAV_STATUS):
 #ifdef USE_DASHBOARD
@@ -2871,6 +2925,9 @@ static bool UBLOX_parse_gps(void)
 #endif
         break;
     case CLSMSG(CLASS_NAV, MSG_NAV_VELNED):
+        if (ubxRcvMsgPayloadLength < sizeof(ubxNavVelned_t)) {
+            return false;
+        }
 #ifdef USE_DASHBOARD
         *dashboardGpsPacketLogCurrentChar = DASHBOARD_LOG_UBLOX_VELNED;
 #endif
@@ -2880,8 +2937,13 @@ static bool UBLOX_parse_gps(void)
         gpsSol.velned.velN = (int16_t)ubxRcvMsgPayload.ubxNavVelned.ned_north; // cm/s
         gpsSol.velned.velE = (int16_t)ubxRcvMsgPayload.ubxNavVelned.ned_east; // cm/s
         gpsSol.velned.velD = (int16_t)ubxRcvMsgPayload.ubxNavVelned.ned_down; // cm/s
+        const uint32_t accuracyCmS = ubxRcvMsgPayload.ubxNavVelned.speed_accuracy;
+        gpsSol.acc.sAcc = accuracyCmS <= UINT32_MAX / 10U ? accuracyCmS * 10U : UINT32_MAX;
         gpsMarkVerticalVelocity(true);
         ubxHaveNewSpeed = true;
+        if (ubxHaveNewValidFix) {
+            positionEstimatorCaptureGps(&gpsSol, false, true, true, ubxRcvMsgPayload.ubxNavVelned.time);
+        }
 #ifdef USE_RTC_TIME
         setRtcDateTimeFromGps();
 #endif

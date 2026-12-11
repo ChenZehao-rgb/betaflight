@@ -24,6 +24,7 @@
 #include <math.h>
 
 #include "platform.h"
+#include "flight/position_estimator.h"
 
 #ifdef USE_RANGEFINDER
 
@@ -362,6 +363,7 @@ bool rangefinderProcess(float cosTiltAngle)
 
     DEBUG_SET(DEBUG_RANGEFINDER, 1, rangefinder.rawAltitude);
     DEBUG_SET(DEBUG_RANGEFINDER, 2, rangefinder.calculatedAltitude);
+    positionEstimatorCaptureRangefinder();
 
     return true;
 }

@@ -18,6 +18,7 @@ extern "C" {
 #include "flight/imu.h"
 #include "flight/position.h"
 #include "flight/position_estimator.h"
+#include "flight/position_filter.h"
 #include "telemetry/mavlink_odometry.h"
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wpedantic"
@@ -34,10 +35,12 @@ void getLinearAccelENU(float *accelEast, float *accelNorth, float *accelUp);
 #include "sensors/gyro.h"
 #include "sensors/barometer.h"
 #include "sensors/rangefinder.h"
+#include "sensors/opticalflow.h"
 #include "sensors/sensors.h"
 
 PG_REGISTER(positionConfig_t, positionConfig, PG_POSITION, 0);
 PG_REGISTER(gpsConfig_t, gpsConfig, PG_GPS_CONFIG, 4);
+PG_REGISTER(imuConfig_t, imuConfig, PG_IMU_CONFIG, 3);
 }
 
 #include "gtest/gtest.h"
@@ -55,6 +58,11 @@ void getQuaternion(quaternion_t *q) { *q = (quaternion_t)QUATERNION_INITIALIZE; 
 bool imuIsHeadingValid(void) { return true; }
 bool imuIsMagHeadingValid(void) { return false; }
 matrix33_t rMat;
+attitudeEulerAngles_t attitude;
+static opticalflow_t opticalflow;
+static bool flowHealthy;
+bool isOpticalflowHealthy(void) { return flowHealthy; }
+const opticalflow_t *getOpticalFlowData(void) { return &opticalflow; }
 gpsSolutionData_t gpsSol;
 
 static uint32_t enabledSensors = 0;
@@ -64,6 +72,7 @@ static float baroAltCm = 0.0f;
 static timeUs_t fakeMicros = 0;
 static bool newGpsData = true;
 static uint16_t velocitySequence = 0;
+static uint16_t lastVelocitySequence = 0;
 static bool verticalVelocityValid = false;
 static float longitudeScale = 1.0f;
 float getGpsCosLat(void) { return longitudeScale; }
@@ -75,19 +84,6 @@ float getBaroAltitude(void) { return baroAltCm; }
 
 timeUs_t micros(void) { return fakeMicros; }
 
-bool gpsHasNewData(uint16_t *gpsStamp)
-{
-    if (!newGpsData) return false;
-    (*gpsStamp)++;
-    return true;
-}
-
-bool gpsHasNewVerticalVelocity(uint16_t *stamp) {
-	const bool updated = *stamp != velocitySequence;
-	*stamp = velocitySequence;
-	return updated && verticalVelocityValid;
-}
-
 void GPS_distance2d(const gpsLocation_t *from, const gpsLocation_t *to, vector2_t *dest)
 {
     // Simplified (no Earth-scale projection): return integer-unit deltas so sign tests work.
@@ -96,10 +92,30 @@ void GPS_distance2d(const gpsLocation_t *from, const gpsLocation_t *to, vector2_
 }
 }
 
+static void captureImu()
+{
+    acc.isAccelUpdatedAtLeastOnce = true;
+    acc.sampleTimeUs = fakeMicros;
+    positionEstimatorCaptureImu();
+}
+
 static void stepEstimator(unsigned count = 1)
 {
     for (unsigned i = 0; i < count; i++) {
         fakeMicros += 10000; // 100 Hz
+        captureImu();
+        if (newGpsData && sensors(SENSOR_GPS) && STATE(GPS_FIX)) {
+            const bool vertical = verticalVelocityValid && lastVelocitySequence != velocitySequence;
+            lastVelocitySequence = velocitySequence;
+            positionEstimatorCaptureGps(&gpsSol, true, gpsConfig()->provider != GPS_NMEA || vertical,
+                                         vertical, POSITION_GPS_TOW_UNKNOWN);
+        }
+        if (sensors(SENSOR_BARO)) {
+            positionEstimatorCaptureBaro(baroAltCm);
+        }
+        if (sensors(SENSOR_RANGEFINDER)) {
+            positionEstimatorCaptureRangefinder();
+        }
         positionEstimatorUpdate();
     }
 }
@@ -109,10 +125,15 @@ protected:
     void SetUp() override
     {
         longitudeScale = 1.0f;
+        attitude = {};
+        opticalflow = {};
+        flowHealthy = false;
         memset(&acc, 0, sizeof(acc));
         memset(&rMat, 0, sizeof(rMat));
         memset(&gpsSol, 0, sizeof(gpsSol));
         memset(debug, 0, sizeof(debug));
+        debugMode = DEBUG_NONE;
+        imuConfigMutable()->acc_gnss_weight = false;
 
         // Identity rotation and 1G reciprocal scale so zero accel stays zero.
         rMat.m[NWU_N][X] = 1.0f;
@@ -133,16 +154,99 @@ protected:
         fakeMicros = 0;
         newGpsData = true;
         gpsConfigMutable()->provider = GPS_UBLOX;
-	velocitySequence = 0;
+	velocitySequence = lastVelocitySequence = 0;
 	verticalVelocityValid = false;
 
         positionConfigMutable()->altitude_source = ALTITUDE_SOURCE_RANGEFINDER_PREFER;
         positionConfigMutable()->altitude_prefer_baro = 100;
         positionConfigMutable()->rangefinder_max_range_cm = 400;
+        positionConfigMutable()->gps_pos_delay_ms = 0;
+        positionConfigMutable()->gps_vel_delay_ms = 0;
+        positionConfigMutable()->estimator_delay_max_ms = 0;
 
         positionEstimatorInit();
     }
 };
+
+static float submitHorizontalVelocity(uint32_t elapsedUs, uint32_t towMs, int16_t north, int16_t east)
+{
+    fakeMicros += elapsedUs;
+    gpsSol.velned.velN = north;
+    gpsSol.velned.velE = east;
+    positionEstimatorCaptureGps(&gpsSol, false, true, false, towMs);
+    return positionEstimatorGetAttitudeAccWeight(fakeMicros);
+}
+
+TEST_F(PositionEstimatorTest, AttitudeWeightFitsReceiverEpochsThroughJitterAndWeekWrap)
+{
+    imuConfigMutable()->acc_gnss_weight = true;
+    debugMode = DEBUG_ATTITUDE_ACC_WEIGHT;
+    gpsSol.numSat = 12;
+    gpsSol.acc.sAcc = 400; // Virtual receiver's nominal figure, mm/s.
+    for (unsigned i = 0; i < 8; ++i) {
+        const uint32_t tow = (604799800U + i * 100U) % 604800000U;
+        submitHorizontalVelocity(i % 2 ? 125000U : 75000U, tow, 30 * i, -40 * i);
+        const auto count = debug[7];
+        submitHorizontalVelocity(0, tow, 32000, -32000); // retransmitted epoch
+        EXPECT_EQ(count, debug[7]);
+    }
+    EXPECT_EQ(300, debug[3]);
+    EXPECT_EQ(-400, debug[4]);
+    EXPECT_EQ(1000, debug[6]);
+    EXPECT_EQ(5, debug[7]);
+    EXPECT_FLOAT_EQ(0, positionEstimatorGetAttitudeAccWeight(fakeMicros));
+    fakeMicros += 300000;
+    const float fading = positionEstimatorGetAttitudeAccWeight(fakeMicros);
+    EXPECT_NEAR(0.2f, fading, 0.001f);
+    fakeMicros += 500000;
+    EXPECT_FLOAT_EQ(1, positionEstimatorGetAttitudeAccWeight(fakeMicros));
+    EXPECT_EQ(0, debug[7]);
+}
+
+TEST_F(PositionEstimatorTest, AttitudeWeightPreservesStraightFlightAndRejectsBadVelocity)
+{
+    imuConfigMutable()->acc_gnss_weight = true;
+    debugMode = DEBUG_ATTITUDE_ACC_WEIGHT;
+    gpsSol.numSat = 12;
+    gpsSol.acc.sAcc = 100;
+    for (unsigned i = 0; i < 6; ++i) {
+        EXPECT_FLOAT_EQ(1, submitHorizontalVelocity(100000, POSITION_GPS_TOW_UNKNOWN, 800, 0));
+    }
+    // One spurious velocity jump in otherwise constant-speed flight.
+    EXPECT_FLOAT_EQ(1, submitHorizontalVelocity(100000, POSITION_GPS_TOW_UNKNOWN, 1050, -400));
+    EXPECT_EQ(0, debug[6]);
+    gpsSol.acc.sAcc = 2000;
+    for (unsigned i = 0; i < 6; ++i) {
+        EXPECT_FLOAT_EQ(1, submitHorizontalVelocity(100000, POSITION_GPS_TOW_UNKNOWN, 50 * i, 0));
+    }
+    EXPECT_EQ(0, debug[7]);
+}
+
+TEST_F(PositionEstimatorTest, UnknownSpeedAccuracyNeedsGeometryAndDataRestartsAfterFixLoss)
+{
+    imuConfigMutable()->acc_gnss_weight = true;
+    debugMode = DEBUG_ATTITUDE_ACC_WEIGHT;
+    gpsSol.numSat = 12;
+    gpsSol.acc.sAcc = 0;
+    gpsSol.dop.pdop = 0;
+    for (unsigned i = 0; i < 5; ++i) {
+        EXPECT_FLOAT_EQ(1, submitHorizontalVelocity(100000, POSITION_GPS_TOW_UNKNOWN, 30 * i, 0));
+    }
+    EXPECT_EQ(0, debug[7]);
+    gpsSol.dop.hdop = 100;
+    for (unsigned i = 0; i < 6; ++i) {
+        submitHorizontalVelocity(100000, POSITION_GPS_TOW_UNKNOWN, 30 * i, 0);
+    }
+    EXPECT_FLOAT_EQ(0.25f, positionEstimatorGetAttitudeAccWeight(fakeMicros));
+    stateFlags = 0;
+    fakeMicros += 10000;
+    EXPECT_NEAR(0.27f, positionEstimatorGetAttitudeAccWeight(fakeMicros), 1e-5f);
+    EXPECT_EQ(0, debug[7]);
+    stateFlags = GPS_FIX;
+    submitHorizontalVelocity(100000, POSITION_GPS_TOW_UNKNOWN, 250, 0);
+    EXPECT_EQ(1, debug[7]);
+    EXPECT_EQ(0, debug[6]);
+}
 
 TEST_F(PositionEstimatorTest, RangefinderPreferFallsBackAndRecovers)
 {
@@ -416,7 +520,7 @@ TEST_F(PositionEstimatorTest, BarometerOnlyHasNoMslBaseline)
     stepEstimator();
     EXPECT_TRUE(positionEstimatorGetSnapshot()->gpsZOriginValid);
     EXPECT_FLOAT_EQ(0, positionEstimatorGetSnapshot()->gpsAltitudeOffsetCm);
-    EXPECT_EQ(reset, positionEstimatorGetSnapshot()->resetCounter); // First Z acquisition is not a reset.
+    EXPECT_EQ(reset + 1, positionEstimatorGetSnapshot()->resetCounter); // The altitude-source change resets only Z.
 }
 
 TEST_F(PositionEstimatorTest, ValidSubunitDopUsesPreferredAxisAndZeroFallsBack) {
@@ -505,4 +609,366 @@ TEST_F(PositionEstimatorTest, NmeaPositionUpdatesDoNotReplayInvalidOrOldHorizont
 	gpsSol.velned.velN = -100;
 	stepEstimator();
 	EXPECT_GT(positionEstimatorGetEstimate()->velocity.v[ENU_N], 50);
+}
+
+static void setDelays(unsigned pos, unsigned vel, unsigned horizon)
+{
+    positionConfigMutable()->gps_pos_delay_ms = pos;
+    positionConfigMutable()->gps_vel_delay_ms = vel;
+    positionConfigMutable()->estimator_delay_max_ms = horizon;
+}
+
+static const positionEstimatorTiming_t &timingState()
+{
+    return *positionEstimatorGetTiming();
+}
+
+TEST_F(PositionEstimatorTest, ZeroDelayUsesOriginalKalmanUpdatesAndCovariance)
+{
+    enabledSensors = SENSOR_GPS;
+    positionConfigMutable()->altitude_source = ALTITUDE_SOURCE_GPS_ONLY;
+    positionEstimatorInit();
+    positionKalman_t expected;
+    kalmanInit(&expected, 0, 0, 10000, 10000, 50000);
+    for (unsigned i = 0; i < 60; ++i) {
+        gpsSol.llh.lon = i * 7;
+        gpsSol.velned.velE = 700;
+        if (i != 0) {
+            kalmanPredict(&expected, .01f, 0);
+        }
+        kalmanUpdatePosition(&expected, gpsSol.llh.lon, 500);
+        kalmanUpdateVelocity(&expected, 700, 100);
+        stepEstimator();
+        const auto &s = *positionEstimatorGetSnapshot();
+        EXPECT_NEAR(expected.x[0], s.position[ENU_E] * 100, 0.001f);
+        EXPECT_NEAR(expected.x[1], s.velocity[ENU_E] * 100, 0.001f);
+        EXPECT_NEAR(expected.P[0][0], s.positionVariance[ENU_E] * 10000, 0.002f);
+        EXPECT_EQ(timingState().outputTimeUs, timingState().fusionTimeUs);
+    }
+}
+
+static fcStateSnapshot_t simulateDelayedGps(float speed, float acceleration, unsigned posDelay, unsigned velDelay,
+                                             unsigned horizon)
+{
+    setDelays(posDelay, velDelay, horizon);
+    positionConfigMutable()->altitude_source = ALTITUDE_SOURCE_GPS_ONLY;
+    positionEstimatorInit();
+    uint64_t previous = 0;
+    const auto distance = [speed, acceleration](float time) {
+        const float rampTime = fminf(time, 1.0f);
+        return speed * (.5f * rampTime * rampTime + time - rampTime) + .5f * acceleration * time * time;
+    };
+    const unsigned end = speed ? 7100 : 4100;
+    for (unsigned t = 10; t <= end; t += 10) {
+        fakeMicros += 10000;
+        const float elapsed = fmaxf(0, (t - 1000.0f) * .001f);
+        const float thrust = elapsed > 0 ? acceleration + (t <= 2000 ? speed : 0) : 0;
+        acc.accADC.y = -thrust / 9.80665f;
+        captureImu();
+        if (t <= 1000 || (t % 100) == 0) {
+            // Receiver values have a fixed independent latency from each physical signal.
+            const unsigned actualPosDelay = posDelay ? posDelay : 300;
+            const unsigned actualVelDelay = velDelay ? velDelay : 300;
+            const float posTime = fmaxf(0, elapsed - .001f * actualPosDelay);
+            const float velTime = fmaxf(0, elapsed - .001f * actualVelDelay);
+            gpsSol.llh.lon = lrintf(100 * distance(posTime));
+            gpsSol.velned.velE = lrintf(100 * (speed * fminf(velTime, 1.0f) + acceleration * velTime));
+            positionEstimatorCaptureGps(&gpsSol, true, true, false, POSITION_GPS_TOW_UNKNOWN);
+        }
+        positionEstimatorUpdate();
+        const auto *s = positionEstimatorGetSnapshot();
+        EXPECT_TRUE(s->present);
+        EXPECT_GT(s->timeUs, previous);
+        previous = s->timeUs;
+    }
+    return *positionEstimatorGetSnapshot();
+}
+
+TEST_F(PositionEstimatorTest, ConstantVelocityIsReplayedToTheCurrentEpoch)
+{
+    enabledSensors = SENSOR_GPS;
+    const auto uncompensated = simulateDelayedGps(10, 0, 0, 0, 0);
+    const auto compensated = simulateDelayedGps(10, 0, 300, 300, 400);
+    ASSERT_TRUE(compensated.xyValid);
+    EXPECT_NEAR(53, uncompensated.position[ENU_E], 0.06);
+    EXPECT_NEAR(56, compensated.position[ENU_E], 0.06);
+    EXPECT_NEAR(10, compensated.velocity[ENU_E], 0.05);
+    EXPECT_EQ(400000u, compensated.timeUs - timingState().fusionTimeUs);
+}
+
+TEST_F(PositionEstimatorTest, AccelerationWithIndependentPositionAndVelocityDelays)
+{
+    enabledSensors = SENSOR_GPS;
+    const auto uncompensated = simulateDelayedGps(0, 10, 0, 0, 0);
+    const auto sameDelay = simulateDelayedGps(0, 10, 300, 300, 400);
+    EXPECT_NEAR(31, sameDelay.velocity[ENU_E], 0.08);
+    EXPECT_NEAR(48.05, sameDelay.position[ENU_E], 0.1);
+    const auto s = simulateDelayedGps(0, 10, 150, 300, 400);
+    ASSERT_TRUE(s.xyValid);
+    EXPECT_GT(s.velocity[ENU_E] - uncompensated.velocity[ENU_E], 2.5);
+    EXPECT_NEAR(31, s.velocity[ENU_E], 0.08);
+    EXPECT_NEAR(48.05, s.position[ENU_E], 0.1);
+    EXPECT_EQ(s.timeUs, timingState().outputTimeUs);
+    EXPECT_EQ(150000u, timingState().gpsPosition.receivedTimeUs - timingState().gpsPosition.sampleTimeUs);
+    EXPECT_EQ(300000u, timingState().gpsVelocity.receivedTimeUs - timingState().gpsVelocity.sampleTimeUs);
+    // The codec consumes the predicted position/velocity and the matching IMU epoch.
+    mavlink_status_t status = {};
+    mavlink_message_t message;
+    mavlinkPackOdometry(&message, &status, &s);
+    mavlink_odometry_t odometry;
+    mavlink_msg_odometry_decode(&message, &odometry);
+    EXPECT_EQ(s.timeUs, odometry.time_usec);
+    EXPECT_FLOAT_EQ(s.position[ENU_E], odometry.y);
+    EXPECT_FLOAT_EQ(s.velocity[ENU_E], odometry.vy);
+}
+
+TEST_F(PositionEstimatorTest, FractionalIntervalsAndHistoricalAttitude)
+{
+    enabledSensors = SENSOR_GPS;
+    newGpsData = false;
+    setDelays(0, 0, 23);
+    stepEstimator(); // First nav epoch and XY reset.
+    const auto time0 = timingState().outputTimeUs;
+
+    // Before a 90-degree heading change, body -Y thrust points East.
+    acc.accADC.y = -1;
+    fakeMicros += 8000;
+    captureImu();
+    // After the turn body -Y points North. Capture this orientation only
+    // for subsequent samples. The horizon splits the preceding interval.
+    rMat.m[NWU_N][X] = 0;
+    rMat.m[NWU_N][Y] = -1;
+    rMat.m[NWU_W][X] = 1;
+    rMat.m[NWU_W][Y] = 0;
+    fakeMicros += 12000;
+    captureImu();
+    fakeMicros += 9000;
+    captureImu();
+    fakeMicros += 11000;
+    captureImu();
+    positionEstimatorUpdate();
+    EXPECT_EQ(time0 + 17000u, timingState().fusionTimeUs);
+    EXPECT_EQ(time0 + 40000u, timingState().outputTimeUs);
+    const auto *state = positionEstimatorGetSnapshot();
+    EXPECT_NEAR(.0784532, state->velocity[ENU_E], 1e-6);
+    EXPECT_NEAR(.3138128, state->velocity[ENU_N], 1e-6);
+    EXPECT_NEAR(.0028243152, state->position[ENU_E], 1e-6);
+    EXPECT_NEAR(.0050210048, state->position[ENU_N], 1e-6);
+    positionEstimatorUpdate();
+    EXPECT_EQ(time0 + 40000u, timingState().outputTimeUs);
+    EXPECT_FLOAT_EQ(state->velocity[ENU_E], positionEstimatorGetEstimate()->velocity.v[ENU_E] * .01f);
+}
+
+TEST_F(PositionEstimatorTest, AsynchronousSensorsFuseExactlyOnceAtTheirSampleEpoch)
+{
+    flowHealthy = true;
+    enabledSensors |= SENSOR_OPTICALFLOW;
+    newGpsData = false;
+    setDelays(5, 9, 40);
+    stepEstimator();
+    const auto time0 = timingState().outputTimeUs;
+
+    fakeMicros += 7000;
+    positionEstimatorCaptureBaro(100);
+    fakeMicros += 2000;
+    positionEstimatorCaptureRangefinder();
+    fakeMicros += 3000;
+    opticalflow.quality = 100;
+    opticalflow.processedFlowRates.y = 0.5f;
+    positionEstimatorCaptureOpticalFlow();
+    fakeMicros += 3000;
+    positionEstimatorCaptureGps(&gpsSol, true, true, true, 123);
+    const auto sequence = positionEstimatorGetSnapshot()->sequence;
+    positionEstimatorUpdate();
+    EXPECT_EQ(5u, timingState().observationCount); // All future relative to the delayed fusion horizon.
+    EXPECT_EQ(sequence, positionEstimatorGetSnapshot()->sequence);
+
+    fakeMicros += 30000;
+    captureImu();
+    positionEstimatorUpdate(); // Horizon +5 ms.
+    EXPECT_EQ(5u, timingState().observationCount);
+    fakeMicros += 4000;
+    captureImu();
+    positionEstimatorUpdate(); // GPS velocity (+6 ms), baro (+7 ms), rangefinder (+9 ms).
+    EXPECT_EQ((1u << 0) | (1u << 1) | (1u << 2) | (1u << 3), positionEstimatorGetSnapshot()->sourceFlags);
+    EXPECT_EQ(time0 + 6000, timingState().gpsVelocity.fusedTimeUs);
+    EXPECT_EQ(time0 + 49000, timingState().gpsVelocity.fusionExecutionUs);
+    EXPECT_EQ(2u, timingState().observationCount);
+
+    fakeMicros += 3000;
+    captureImu();
+    positionEstimatorUpdate(); // GPS position (+10 ms) then flow (+12 ms).
+    EXPECT_EQ((1u << 0) | (1u << 1) | (1u << 4), positionEstimatorGetSnapshot()->sourceFlags);
+    EXPECT_EQ(time0 + 10000, timingState().gpsPosition.fusedTimeUs);
+    EXPECT_EQ(time0 + 15000, timingState().gpsPosition.receivedTimeUs);
+    EXPECT_EQ(40000u, positionEstimatorGetSnapshot()->xyObservationAgeUs);
+    EXPECT_EQ(42000u, positionEstimatorGetSnapshot()->zObservationAgeUs);
+
+    fakeMicros += 10000;
+    captureImu();
+    positionEstimatorUpdate();
+    EXPECT_EQ(0u, timingState().observationCount);
+    EXPECT_EQ(0u, positionEstimatorGetSnapshot()->sourceFlags);
+    EXPECT_EQ(50000u, positionEstimatorGetSnapshot()->xyObservationAgeUs);
+}
+
+TEST_F(PositionEstimatorTest, ReceiverReorderingAndWeekRollover)
+{
+    enabledSensors = SENSOR_GPS;
+    newGpsData = false;
+    stepEstimator();
+    gpsSol.velned.velE = 100;
+    positionEstimatorCaptureGps(&gpsSol, true, true, false, 604799990);
+    gpsSol.velned.velE = 200;
+    positionEstimatorCaptureGps(&gpsSol, true, true, false, 0);
+    gpsSol.velned.velE = -10000;
+    positionEstimatorCaptureGps(&gpsSol, true, true, false, 604799995);
+    positionEstimatorCaptureGps(&gpsSol, true, true, false, 0);
+    EXPECT_EQ(4u, timingState().lateObservations);
+    EXPECT_EQ(4u, timingState().observationCount);
+    stepEstimator();
+    EXPECT_EQ(0u, timingState().gpsVelocity.receiverTowMs);
+    EXPECT_GT(positionEstimatorGetSnapshot()->velocity[ENU_E], 1.0);
+}
+
+TEST_F(PositionEstimatorTest, HistoryAndQueueOverflowsAndImuOutage)
+{
+    newGpsData = false;
+    setDelays(0, 0, 100);
+    stepEstimator();
+    for (unsigned i = 0; i < 140; ++i) {
+        positionEstimatorCaptureBaro(i);
+    }
+    EXPECT_EQ(128u, timingState().observationCount);
+    EXPECT_EQ(12u, timingState().observationOverflows);
+    for (unsigned i = 0; i < 65; ++i) {
+        fakeMicros += 10000;
+        captureImu();
+    }
+    EXPECT_EQ(1u, timingState().imuHistoryOverflows);
+    EXPECT_EQ(0u, timingState().observationCount);
+    positionEstimatorUpdate();
+    EXPECT_FALSE(positionEstimatorIsValidZ());
+
+    const auto before = positionEstimatorGetSnapshot()->timeUs;
+    fakeMicros += 60000;
+    positionEstimatorUpdate();
+    EXPECT_EQ(1u, timingState().imuTimingErrors);
+    EXPECT_FALSE(positionEstimatorGetSnapshot()->present);
+    EXPECT_FALSE(positionEstimatorIsValidXY());
+    EXPECT_FALSE(positionEstimatorIsValidZ());
+    captureImu();
+    positionEstimatorUpdate();
+    EXPECT_GT(positionEstimatorGetSnapshot()->timeUs, before);
+    EXPECT_FALSE(positionEstimatorIsValidZ());
+}
+
+TEST_F(PositionEstimatorTest, DelayedStartupDropsPreHistoryAndRejectsBadConfig)
+{
+    enabledSensors = SENSOR_GPS;
+    setDelays(150, 250, 200);
+    stepEstimator();
+    EXPECT_FALSE(timingState().delayConfigValid);
+    EXPECT_FALSE(positionEstimatorGetSnapshot()->present);
+
+    setDelays(150, 200, 250);
+    stepEstimator();
+    EXPECT_TRUE(timingState().delayConfigValid);
+    EXPECT_EQ(2u, timingState().lateObservations);
+    EXPECT_FALSE(positionEstimatorGetSnapshot()->xyValid);
+    stepEstimator(30);
+    EXPECT_TRUE(positionEstimatorGetSnapshot()->xyValid);
+    EXPECT_EQ(250000u, timingState().outputTimeUs - timingState().fusionTimeUs);
+}
+
+TEST_F(PositionEstimatorTest, PendingImuSignalsFreshSamplesAndClearsOnUpdateOrReset)
+{
+    EXPECT_FALSE(positionEstimatorHasPendingImu());
+
+    fakeMicros += 10000;
+    captureImu();
+    ASSERT_TRUE(positionEstimatorHasPendingImu());
+    positionEstimatorUpdate();
+    EXPECT_FALSE(positionEstimatorHasPendingImu());
+
+    fakeMicros += 1000;
+    positionEstimatorCaptureImu(); // The accelerometer sample has already been consumed.
+    EXPECT_FALSE(positionEstimatorHasPendingImu());
+
+    fakeMicros += 9000;
+    captureImu();
+    ASSERT_TRUE(positionEstimatorHasPendingImu());
+    positionEstimatorInit();
+    EXPECT_FALSE(positionEstimatorHasPendingImu());
+}
+
+TEST_F(PositionEstimatorTest, ClockWrapAndNoRepublishingWithoutImu)
+{
+    enabledSensors = SENSOR_GPS;
+    fakeMicros = UINT32_MAX - 15000;
+    stepEstimator();
+    const auto before = *positionEstimatorGetSnapshot();
+    fakeMicros += 1234;
+    positionEstimatorUpdate(); // No new accelerometer sample.
+    EXPECT_EQ(before.sequence, positionEstimatorGetSnapshot()->sequence);
+    stepEstimator(2);
+    EXPECT_EQ(before.timeUs + 21234, positionEstimatorGetSnapshot()->timeUs);
+    EXPECT_EQ(0u, timingState().imuTimingErrors);
+}
+
+TEST_F(PositionEstimatorTest, IndependentResetDoesNotReusePendingPreResetMeasurements)
+{
+    enabledSensors = SENSOR_GPS;
+    setDelays(30, 50, 100);
+    stepEstimator(30);
+    ASSERT_TRUE(positionEstimatorIsValidXY());
+    ASSERT_TRUE(positionEstimatorIsValidZ());
+    const uint32_t reset = positionEstimatorGetSnapshot()->resetCounter;
+    positionEstimatorResetXY();
+    EXPECT_FALSE(positionEstimatorIsValidXY());
+    EXPECT_TRUE(positionEstimatorIsValidZ());
+    newGpsData = false;
+    stepEstimator(10);
+    EXPECT_FALSE(positionEstimatorIsValidXY());
+    EXPECT_TRUE(positionEstimatorIsValidZ());
+    EXPECT_EQ(reset + 1, positionEstimatorGetSnapshot()->resetCounter);
+
+    newGpsData = true;
+    stepEstimator(15);
+    ASSERT_TRUE(positionEstimatorIsValidXY());
+    positionEstimatorResetZ();
+    EXPECT_TRUE(positionEstimatorIsValidXY());
+    EXPECT_FALSE(positionEstimatorIsValidZ());
+    stepEstimator(9);
+    EXPECT_TRUE(positionEstimatorIsValidXY());
+    EXPECT_FALSE(positionEstimatorIsValidZ());
+    stepEstimator();
+    EXPECT_TRUE(positionEstimatorIsValidZ());
+}
+
+TEST_F(PositionEstimatorTest, NoGpsBarometerAndFlowRemainUsable)
+{
+    enabledSensors = SENSOR_BARO;
+    stateFlags = 0;
+    setDelays(0, 0, 100);
+    stepEstimator(30);
+    ASSERT_TRUE(positionEstimatorIsValidZ());
+    ASSERT_FALSE(positionEstimatorIsValidXY());
+    EXPECT_EQ(100000u, positionEstimatorGetSnapshot()->zObservationAgeUs);
+
+    enabledSensors = SENSOR_OPTICALFLOW | SENSOR_RANGEFINDER;
+    flowHealthy = true;
+    opticalflow.quality = 99;
+    opticalflow.processedFlowRates.y = 0.5f;
+    for (unsigned i = 0; i < 30; ++i) {
+        fakeMicros += 10000;
+        captureImu();
+        positionEstimatorCaptureRangefinder();
+        positionEstimatorCaptureOpticalFlow();
+        positionEstimatorUpdate();
+    }
+    EXPECT_TRUE(positionEstimatorIsValidXY());
+    EXPECT_TRUE(positionEstimatorIsValidZ());
+    EXPECT_GT(positionEstimatorGetSnapshot()->velocity[ENU_N], .4f);
+    EXPECT_EQ(100000u, positionEstimatorGetSnapshot()->xyObservationAgeUs);
 }

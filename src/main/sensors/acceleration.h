@@ -70,6 +70,7 @@ typedef struct acc_s {
     float accMagnitude;                     // in multiples of 1G
     float jerkMagnitude;                    // in multiples of 1G/s (measure of collision strength)
     bool isAccelUpdatedAtLeastOnce;
+    timeUs_t sampleTimeUs; // scheduler time of last successful filtered accelerometer read
 } acc_t;
 
 extern acc_t acc;

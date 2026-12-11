@@ -26,6 +26,11 @@
 
 #ifdef USE_VIRTUAL_GPS
 
+#if ENABLE_SIMULATOR_MULTITHREAD
+#include <pthread.h>
+static pthread_mutex_t virtualGpsLock = PTHREAD_MUTEX_INITIALIZER;
+#endif
+
 #include "io/gps_virtual.h"
 
 static gpsSolutionData_t gpsVirtualData;
@@ -33,10 +38,9 @@ static uint32_t updateCount = 0;
 
 void setVirtualGPS(double latitude, double longitude, double altiutude, double speed, double speed3D, double course, double velNorth, double velEast, double velDown)
 {
-    // May be called from a feeder thread (SITL UDP receive) while the GPS task
-    // reads on the main loop. Populate the struct fully first, then publish by
-    // release-storing the incremented counter: a reader that acquire-loads the
-    // new count is then guaranteed to see the complete data.
+#if ENABLE_SIMULATOR_MULTITHREAD
+    pthread_mutex_lock(&virtualGpsLock);
+#endif
     gpsVirtualData.numSat = 12;    // satellites_in_view
     gpsVirtualData.acc.hAcc = 500; // horizontal_pos_accuracy - convert cm to mm
     gpsVirtualData.acc.vAcc = 500; // vertical_pos_accuracy - convert cm to mm
@@ -56,11 +60,22 @@ void setVirtualGPS(double latitude, double longitude, double altiutude, double s
 
     const uint32_t next = __atomic_load_n(&updateCount, __ATOMIC_RELAXED) + 1;
     __atomic_store_n(&updateCount, next, __ATOMIC_RELEASE);
+#if ENABLE_SIMULATOR_MULTITHREAD
+    pthread_mutex_unlock(&virtualGpsLock);
+#endif
 }
 
-void getVirtualGPS(gpsSolutionData_t *gpsSolData)
+uint32_t getVirtualGPS(gpsSolutionData_t *gpsSolData)
 {
+#if ENABLE_SIMULATOR_MULTITHREAD
+    pthread_mutex_lock(&virtualGpsLock);
+#endif
     *gpsSolData = gpsVirtualData;
+    const uint32_t count = __atomic_load_n(&updateCount, __ATOMIC_ACQUIRE);
+#if ENABLE_SIMULATOR_MULTITHREAD
+    pthread_mutex_unlock(&virtualGpsLock);
+#endif
+    return count;
 }
 
 uint32_t getVirtualGPSUpdateCount(void)

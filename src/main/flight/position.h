@@ -23,6 +23,7 @@
 #include "common/time.h"
 
 #define TASK_ALTITUDE_RATE_HZ 100
+#define POSITION_ESTIMATOR_MAX_DELAY_MS 500
 
 typedef enum {
     ALTITUDE_SOURCE_DEFAULT = 0,
@@ -38,9 +39,20 @@ typedef struct positionConfig_s {
     uint16_t altitude_lpf;                // lowpass cutoff (value / 100) Hz for altitude smoothing
     uint16_t altitude_d_lpf;              // lowpass for (value / 100) Hz for altitude derivative smoothing
     uint16_t rangefinder_max_range_cm;    // Maximum rangefinder range to trust (cm)
+    // Append-only PG_POSITION v7. Older records load with these defaults.
+    uint16_t gps_pos_delay_ms;
+    uint16_t gps_vel_delay_ms;
+    uint16_t estimator_delay_max_ms;
 } positionConfig_t;
 
 PG_DECLARE(positionConfig_t, positionConfig);
+
+static inline bool positionDelayConfigValid(const positionConfig_t *config)
+{
+    return config->estimator_delay_max_ms <= POSITION_ESTIMATOR_MAX_DELAY_MS &&
+           config->gps_pos_delay_ms <= config->estimator_delay_max_ms &&
+           config->gps_vel_delay_ms <= config->estimator_delay_max_ms;
+}
 
 float getAltitudeCm(void);
 float getAltitudeDerivative(void);

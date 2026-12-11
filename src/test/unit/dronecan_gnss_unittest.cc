@@ -28,6 +28,10 @@ extern "C" {
 
     #include "canard.h"
     #include "io/gps.h"
+    #include "flight/position_estimator.h"
+
+    gpsConfig_t gpsConfig_System = {.provider = GPS_DRONECAN};
+    void positionEstimatorCaptureGps(const gpsSolutionData_t *, bool, bool, bool, uint32_t) {}
     #include "io/dronecan/dronecan.h"
     #include "io/dronecan/dronecan_gnss.h"
     #include "io/dronecan/dronecan_msg.h"

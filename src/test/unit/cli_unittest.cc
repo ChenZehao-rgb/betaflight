@@ -40,6 +40,8 @@ extern "C" {
     #include "fc/runtime_config.h"
     #include "flight/mixer.h"
     #include "flight/pid.h"
+    #include "flight/position.h"
+    #include "flight/position_estimator.h"
     #include "flight/servos.h"
     #include "io/beeper.h"
     #include "io/ledstrip.h"
@@ -98,6 +100,8 @@ extern "C" {
     PG_REGISTER(pidConfig_t, pidConfig, PG_PID_CONFIG, 0);
     PG_REGISTER(gyroConfig_t, gyroConfig, PG_GYRO_CONFIG, 0);
     PG_REGISTER(gpsConfig_t, gpsConfig, PG_GPS_CONFIG, 0);
+    PG_REGISTER(positionConfig_t, positionConfig, PG_POSITION, 7);
+    void positionEstimatorCaptureGps(const gpsSolutionData_t *, bool, bool, bool, uint32_t) {}
     PG_REGISTER(gpsRescueConfig_t, gpsRescueConfig, PG_GPS_RESCUE, 0);
 
     PG_REGISTER_WITH_RESET_FN(int8_t, unitTestData, PG_RESERVED_FOR_TESTING_1, 0);

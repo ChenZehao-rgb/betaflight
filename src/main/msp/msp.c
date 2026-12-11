@@ -27,6 +27,7 @@
 #include <ctype.h>
 
 #include "platform.h"
+#include "flight/position_estimator.h"
 
 #include "blackbox/blackbox.h"
 #include "blackbox/blackbox_io.h"
@@ -3946,7 +3947,10 @@ RAM_CODE static mspResult_e mspProcessInCommand(mspDescriptor_t srcDesc, int16_t
 #endif
 
 #ifdef USE_GPS
-    case MSP2_SENSOR_GPS:
+    case MSP2_SENSOR_GPS: {
+        if (dataSize < 50) {
+            return MSP_RESULT_ERROR;
+        }
         (void)sbufReadU8(src);              // instance
         (void)sbufReadU16(src);             // gps_week
         gpsSol.time = sbufReadU32(src);     // ms_tow
@@ -3961,8 +3965,11 @@ RAM_CODE static mspResult_e mspProcessInCommand(mspDescriptor_t srcDesc, int16_t
         gpsSol.llh.altCm = sbufReadU32(src); // alt
         int32_t ned_vel_north = (int32_t)sbufReadU32(src);  // ned_vel_north
         int32_t ned_vel_east = (int32_t)sbufReadU32(src);   // ned_vel_east
-        gpsSol.groundSpeed = (uint16_t)sqrtf((ned_vel_north * ned_vel_north) + (ned_vel_east * ned_vel_east));
-        (void)sbufReadU32(src);             // ned_vel_down
+        gpsSol.groundSpeed = (uint16_t)constrainf(sqrtf(sq((float)ned_vel_north) + sq((float)ned_vel_east)), 0, UINT16_MAX);
+        const int32_t ned_vel_down = (int32_t)sbufReadU32(src);
+        gpsSol.velned.velN = constrain(ned_vel_north, INT16_MIN, INT16_MAX);
+        gpsSol.velned.velE = constrain(ned_vel_east, INT16_MIN, INT16_MAX);
+        gpsSol.velned.velD = constrain(ned_vel_down, INT16_MIN, INT16_MAX);
         gpsSol.groundCourse = ((uint16_t)sbufReadU16(src) % 36000) / 10; // incoming value expected to be in centidegrees, output value in decidegrees
         (void)sbufReadU16(src);             // true_yaw
         (void)sbufReadU16(src);             // year
@@ -3971,16 +3978,26 @@ RAM_CODE static mspResult_e mspProcessInCommand(mspDescriptor_t srcDesc, int16_t
         (void)sbufReadU8(src);              // hour
         (void)sbufReadU8(src);              // min
         (void)sbufReadU8(src);              // sec
+        if (gpsConfig()->provider == GPS_MSP && STATE(GPS_FIX)) {
+            positionEstimatorCaptureGps(&gpsSol, true, true, true, gpsSol.time);
+        }
         GPS_update |= GPS_MSP_UPDATE;        // MSP data signalisation to GPS functions
         break;
+    }
 
     case MSP_SET_RAW_GPS:
+        if (dataSize < 14) {
+            return MSP_RESULT_ERROR;
+        }
         gpsSetFixState(sbufReadU8(src));
         gpsSol.numSat = sbufReadU8(src);
         gpsSol.llh.lat = sbufReadU32(src);
         gpsSol.llh.lon = sbufReadU32(src);
         gpsSol.llh.altCm = sbufReadU16(src) * 100; // alt changed from 1m to 0.01m per lsb since MSP API 1.39 by RTH. Received MSP altitudes in 1m per lsb have to upscaled.
         gpsSol.groundSpeed = sbufReadU16(src);
+        if (gpsConfig()->provider == GPS_MSP && STATE(GPS_FIX)) {
+            positionEstimatorCaptureGps(&gpsSol, true, false, false, POSITION_GPS_TOW_UNKNOWN);
+        }
         GPS_update |= GPS_MSP_UPDATE;        // MSP data signalisation to GPS functions
         break;
 #endif // USE_GPS
